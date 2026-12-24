@@ -33,7 +33,7 @@ if __name__ == "__main__":
         engine = TopicIndex(root)
         engine.folder.mkdir(parents=True)
         (engine.folder / 'model.onnx').touch()
-        (engine.folder / 'selected_tags.csv').write_text("name,category\nred,0\nblue,0\n")
+        (engine.folder / 'selected_tags.csv').write_text("name,category\nred,0\nblue,0\nhero,4\nrival,4\n")
         paths = [root / f"{i}.png" for i in range(4)]
         for i, path in enumerate(paths):
             Image.new("RGB", (40+i, 40), "red").save(path)
@@ -143,12 +143,68 @@ if __name__ == "__main__":
         assert view._staged[0]["path"]==chosen
         view._undo()
         assert view._images==bigger
+        from core.visual_search import basic_tags, library_images, suggest_tags
+        assert basic_tags("Enfoque en pies sin zapatos",{"foot_focus","shoes"}) == ["foot_focus","except:shoes"]
+        assert basic_tags("Hatsune Miku",{"hatsune_miku"},True) == ["hatsune_miku"]
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        def read(operation, limit, offset):
+            assert operation == "search_files_paginated"
+            return len(bigger), [(str(p),0) for p in bigger[offset:offset+limit]]
+        view._service = SimpleNamespace(read=read)
+        assert library_images(view._service,50,lambda:False)==sample_paths(tuple(bigger),50)
+        assert library_images(view._service,0,lambda:True) is None
+        dialog.new_filter.click()
+        dialog.kind.setCurrentIndex(1)
+        dialog.name.setText("hero profile")
+        dialog.library.click()
+        assert dialog.safe.isChecked() and not dialog.safe.isEnabled()
+        assert dialog.names == ["hero","rival"]
+        with patch("core.visual_search.requests.Session") as session:
+            inventory = session.return_value.__enter__.return_value.get.return_value
+            inventory.json.return_value = {"models":[{"type":"llm","loaded_instances":[{"id":"test"}]}]}
+            response = session.return_value.__enter__.return_value.post.return_value
+            response.json.return_value = {"output":[{"type":"message","content":
+                '{"include":["hero","unknown"],"exclude":["rival"]}'}]}
+            suggested = suggest_tags("hero without rival",dialog.names,True)
+            assert suggested == (["hero","except:rival"],["unknown"])
+            dialog.suggested(suggested)
+            response.json.return_value = {"output":[{"type":"message","content":
+                '{"include":["foot_focus","barefoot"],"exclude":["shoes"]}'}]}
+            assert suggest_tags("focus",{"foot_focus","barefoot","shoes"}) == (
+                ["foot_focus","except:shoes"], ["barefoot"])
+        engine.infer = lambda raw: np.array([.2,.3,.95,.1 if Path(raw.name) != bigger[0] else .9],dtype="<f2")
+        dialog.scope.setCurrentIndex(dialog.scope.count()-1)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==64 and dialog.total==65
+        assert bigger[0] not in [r[1] for r in dialog.rows]
+        dialog.vote(1,True)
+        assert not view._staged and not dialog.job
+        decide(dialog.yes)
+        wait(lambda: not dialog.job)
+        dialog.topics.setCurrentIndex(1)
+        assert dialog.kind.currentIndex()==0
+        dialog.topics.setCurrentIndex(3)
+        assert dialog.kind.currentIndex()==1 and not dialog.kind.isEnabled()
+        assert dialog.tags.text()=="hero, except:rival"
+        dialog.reject()
+        wait(lambda: not dialog.isVisible())
+        dialog = TopicDialog(view,(),None,_load_pickler_preview,False,engine)
+        dialog.show()
+        wait(lambda: dialog.ready)
+        assert dialog.library.isChecked() and not dialog.library.isEnabled()
+        assert dialog.scope.currentData() == 50
         dialog.reject()
         wait(lambda: not dialog.isVisible())
         view.shutdown()
         wait(view.shutdown_ready)
         engine = TopicIndex(root)
         assert "test" in [r[0] for r in engine.setup()[0]]
+        assert "hero profile" in engine.profiles
+        assert len(engine.scan(("hero profile",[],"",35),bigger,None,lambda:False,
+            lambda *args:None,character=True)[0])==64
+        print("OK: character profiles, library scope, suggestions, exceptions and guarded votes")
         result = engine.scan(("test",[], "",0),paths,None,lambda:False,lambda *args:None)
         assert result == ([],0,4), result
         animation = root / "motion.gif"

@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from core.visual_search import character_weights
 from core.paths import ProjectPaths
 from core.wd_input import wd_input
 
@@ -59,6 +60,7 @@ class TopicIndex:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS topics(
                 name TEXT PRIMARY KEY, tags TEXT, note TEXT, cutoff INTEGER);
+            CREATE TABLE IF NOT EXISTS character_filters(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS examples(
                 name TEXT, sha TEXT, vote INTEGER, PRIMARY KEY(name,sha));
             CREATE TABLE IF NOT EXISTS sampling(
@@ -74,10 +76,16 @@ class TopicIndex:
         rows = list(csv.DictReader(io.StringIO(labels.decode("utf-8-sig"))))
         self.indices = [i for i, row in enumerate(rows) if row["category"] == "0"]
         self.names = [rows[i]["name"] for i in self.indices]
+        self.character_indices = [i for i, row in enumerate(rows) if row["category"] == "4"]
+        self.characters = [rows[i]["name"] for i in self.character_indices]
+        self.weights = character_weights(self.names, self.characters)
+        self.character = False
         self.size = len(rows)
         stat = model.stat()
         self.version = f"wd-general-v1:{stat.st_size}:{stat.st_mtime_ns}:{hashlib.sha256(labels).hexdigest()}"
         with closing(self.open()) as db:
+            self.general_version = self.version
+            self.profiles = {row[0] for row in db.execute("SELECT name FROM character_filters")}
             return list(db.execute("SELECT * FROM topics ORDER BY name COLLATE NOCASE")), self.names
 
     def infer(self, stream):
@@ -101,7 +109,8 @@ class TopicIndex:
         preds = self.session.run(None, {inp.name: batch})[0][0]
         if len(preds) != self.size or not np.isfinite(preds).all():
             raise RuntimeError("wd_output_mismatch")
-        return preds[self.indices].astype("<f2")
+        indices = self.indices + self.character_indices if self.character else self.indices
+        return preds[indices].astype("<f2")
 
     def feature(self, db, path, *, identity_only=False):
         def identity_of(st):
@@ -157,14 +166,23 @@ class TopicIndex:
             else:
                 db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,?)", (name, sha, value))
 
-    def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False):
+    def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False, character=False):
         self.issues = []
         self.samples = {}
         self.stopping = stop
         name, tags, note, cutoff = config
-        columns = [self.names.index(tag) for tag in tags]
+        self.character = character
+        self.version = self.general_version + (":character-v1" if character else "")
+        names = self.characters if character else self.names
+        offset = len(self.names) if character else 0
+        columns = [offset + names.index(t) for t in tags if not t.startswith("except:")]
+        exceptions = [offset + names.index(t[7:]) for t in tags if t.startswith("except:")]
         results, skipped = [], 0
         with closing(self.open()) as db:
+            if db.execute("SELECT 1 FROM topics WHERE name=?", (name,)).fetchone():
+                profile = db.execute("SELECT 1 FROM character_filters WHERE name=?", (name,)).fetchone()
+                if bool(profile) != character:
+                    raise ValueError("filter_type_mismatch")
             if seed:
                 sha, identity, _ = self.feature(db, seed[0])
                 if identity != seed[1]:
@@ -172,6 +190,9 @@ class TopicIndex:
             with db:
                 db.execute("INSERT OR REPLACE INTO topics VALUES(?,?,?,?)",
                            (name, json.dumps(tags), note, cutoff))
+                if character:
+                    db.execute("INSERT OR IGNORE INTO character_filters VALUES(?)", (name,))
+                    self.profiles.add(name)
                 if seed:
                     db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,1)", (name, sha))
             votes = dict(db.execute("SELECT sha,vote FROM examples WHERE name=?", (name,)))
@@ -179,6 +200,8 @@ class TopicIndex:
             for vote, blob in db.execute("""SELECT vote,vector FROM examples JOIN features USING(sha)
                                            WHERE name=? AND version=?""", (name, self.version)):
                 v = np.frombuffer(blob, "<f2").astype(np.float32)
+                if character:
+                    v = v * self.weights
                 sums[vote] = sums.get(vote, 0) + unit(v)
             pos, neg = (unit(sums[k]) if k in sums else None for k in (1, 0))
             if not previous and not columns and pos is None:
@@ -203,7 +226,16 @@ class TopicIndex:
                     continue
                 if digest in votes:
                     continue
-                score = rank(vector, columns, pos, neg)
+                if exceptions and np.max(vector[exceptions]) >= 0.5:
+                    continue
+                if character:
+                    similarity = rank(vector * self.weights, [], pos, neg)
+                    confidence = rank(vector, columns, None, None)
+                    score = max(confidence, similarity)
+                    if neg is not None and confidence >= similarity:
+                        score *= 1 - 0.5 * max(0., float(unit(vector * self.weights) @ neg))
+                else:
+                    score = rank(vector, columns, pos, neg)
                 matched += int(score * 100 >= cutoff)
                 if collect_all or score * 100 >= cutoff:
                     results.append((score, path, digest, identity))

@@ -6,8 +6,9 @@ from time import monotonic
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QSize
 from PySide6.QtGui import QPixmap, QIcon, QColor, QPen, QPainter
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
+    QInputDialog, QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
 
+from core.visual_search import basic_tags, library_images, suggest_tags
 from core.visual_topics import TopicIndex, reduced_frame
 from core.image_preview import ImagePreview, _identity
 from core.metadata.bundle import MetadataBundle
@@ -147,6 +148,10 @@ class TopicDialog(QDialog):
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
         layout.addLayout(controls)
+        self.kind = QComboBox()
+        self.kind.addItems([self.t("theme_kind","Topic"), self.t("character_kind","Character")])
+        self.kind.setToolTip(self.t("kind_tip","Choose a type for a new filter. Character profiles use names or examples from different artists."))
+        controls.addWidget(self.kind)
         self.topics = QComboBox()
         self.topics.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.topics.setMinimumContentsLength(15)
@@ -173,6 +178,9 @@ class TopicDialog(QDialog):
         self.options.setToolTip(self.t("search_general_wd_tags_in_english",'Search general WD tags in English'))
         line.addWidget(self.options)
         self.button(line,self.t("add",'Add'),self.t("match_any_listed_tag",'Match any listed tag'),self.add_tag)
+        self.exclude = self.button(line,self.t("except","Exclude"),
+            self.t("except_tip","Skip candidates when this tag scores at least 50, even at minimum score zero."),
+            lambda: self.add_tag(True))
         self.tags = QLineEdit()
         self.tags.setPlaceholderText(self.t("optional_tags_comma_separated",'Optional tags, comma-separated'))
         self.tags.setToolTip(self.t("use_exact_wd_names_or_leave",'Use exact WD names or leave blank with an example'))
@@ -190,19 +198,20 @@ class TopicDialog(QDialog):
         self.previous = QCheckBox(self.t("previous","Review saved examples"))
         self.previous.setToolTip(self.t("previous_tip","Show prior votes in this set to correct them. Ignores the minimum score."))
         filters.addWidget(self.previous)
+        self.describe = self.button(filters,self.t("describe","Describe…"),
+            self.t("describe_tip","Ask the local language model for editable tags. No images are sent."),self.describe_filter)
+        self.library = QCheckBox(self.t("library","Entire library"))
+        self.library.setToolTip(self.t("library_tip","Search indexed images across folders. Votes only, no discard marks."))
+        filters.addWidget(self.library)
+        self.library.toggled.connect(self.change_scope)
+        self.kind.currentIndexChanged.connect(self.change_kind)
         self.previous.toggled.connect(self.clear_hits)
         if seed:
             self.example.setToolTip(self.example.toolTip() + "\n" + seed[0].name)
         scope = QHBoxLayout()
         layout.addLayout(scope)
         self.scope = QComboBox()
-        for n in (50, 200, 0):
-            if n and n >= len(paths):
-                continue
-            text = self.t("sample", "Sample · {n}") if n else self.t("all", "Full set · {n}")
-            self.scope.addItem(text.format(n=min(n or len(paths),len(paths))), n)
-            if n and n >= len(paths):
-                break
+        self.change_scope(False)
         self.scope.setToolTip(self.t("scope_tip","Repeatable sample of the loaded set. Saved examples remain available across sets."))
         self.scope.currentIndexChanged.connect(self.clear_hits)
         scope.addWidget(self.scope)
@@ -253,12 +262,14 @@ class TopicDialog(QDialog):
         self.stop = self.button(actions,self.t("stop",'Stop'),self.t("stop_after_the_current_image_and",'Stop after the current image and keep cached work'),self.cancel)
         self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Save settings and scan images and animations locally.'),lambda: self.scan())
         primary(self.go)
-        self.fields = [self.new_filter,self.save_filter,self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
+        self.fields = [self.library,self.kind,self.describe,self.exclude,self.new_filter,self.save_filter,self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
         self.topics.currentIndexChanged.connect(self.choose)
         for field in (self.name, self.tags):
             field.textEdited.connect(self.clear_hits)
         self.cut.valueChanged.connect(self.refilter)
         self.ready = False
+        if not paths and parent._service is not None:
+            self.library.setChecked(True)
         self.from_image = from_image
         self.run_task(lambda _: self.engine.setup(),self.loaded)
 
@@ -377,6 +388,7 @@ class TopicDialog(QDialog):
             frames=", ".join(str(i+1) for i in frames),total=total)
 
     def progress(self,i,total,count,failed):
+        self.bar.setRange(0,max(1,total))
         self.bar.setValue(i-1)
         self.report.setText(self.t("report_count","Skipped {n} · animations {a}").format(n=failed,a=len(self.engine.samples)))
         self.status.setText(self.t("scanning_i_n_c_candidates_f",'Scanning {i}/{n} · {c} candidates · {f} skipped').format(i=i,n=total,c=count,f=failed))
@@ -391,8 +403,10 @@ class TopicDialog(QDialog):
         if not self.exiting:
             self.bar.hide()
             self.report.setText(self.t("report_count","Skipped {n} · animations {a}").format(n=len(self.engine.issues),a=len(self.engine.samples)))
+            if hasattr(task,"total"):
+                self.total = task.total
             if task.error:
-                self.status.setText(task.error)
+                self.status.setText(self.t("library_changed","Library changed. Scan again.") if task.error == "library_changed" else task.error)
             else:
                 callback(task.value)
             self.enable()
@@ -402,6 +416,9 @@ class TopicDialog(QDialog):
         for w in self.fields+[self.go,self.hits]:
             w.setEnabled(free)
         creating = self.topics.currentIndex() <= 0
+        self.kind.setEnabled(free and creating)
+        self.library.setEnabled(free and (bool(self.paths) or not self.library.isChecked()) and self.parent()._service is not None)
+        self.safe.setEnabled(free and not self.library.isChecked())
         self.new_filter.setEnabled(free and not creating)
         self.name.setVisible(creating)
         self.save_filter.setVisible(creating)
@@ -409,6 +426,8 @@ class TopicDialog(QDialog):
         self.go.setText(self.t("create_scan","Create and scan") if creating else self.t("save_and_scan","Save and scan"))
         self.mode_hint.setText(self.t("practice_help","Practice saves examples but blocks discard marks.")
             if self.safe.isChecked() else self.t("live_help","Discard marks are enabled. Undoing a mark keeps the example."))
+        if self.library.isChecked():
+            self.mode_hint.setText(self.t("library_tip","Search indexed images across folders. Votes only, no discard marks."))
         self.report.setEnabled(free and bool(self.engine.samples or self.engine.issues))
         self.back.setEnabled(free and self.page>0)
         self.forward.setEnabled(free and (self.page+1)*PAGE<len(self.rows))
@@ -418,10 +437,11 @@ class TopicDialog(QDialog):
         self.stop.setEnabled(bool(self.job and self.callback == self.results))
         self.skip.setEnabled(free and self.hits.currentRow()>=0)
         for b in [self.yes,self.no,self.discard]:
-            b.setEnabled(free and self.reviewed is not None and (b != self.discard or not self.safe.isChecked()))
+            b.setEnabled(free and self.reviewed is not None and (b != self.discard or not (self.safe.isChecked() or self.library.isChecked())))
 
     def loaded(self,data):
-        configs,self.names = data
+        configs,self.general_names = data
+        self.names = self.general_names
         self.ready = True
         self.options.addItems(sorted(self.names))
         self.options.completer().setFilterMode(Qt.MatchContains)
@@ -438,6 +458,7 @@ class TopicDialog(QDialog):
         self.options.clearEditText()
         self.clear_hits()
         name,tags,note,cut = self.topics.currentData() or ("","[]","",35)
+        self.kind.setCurrentIndex(int(name in self.engine.profiles))
         self.name.setText(name)
         self.note.setText(note)
         self.tags.setText(", ".join(json.loads(tags)))
@@ -446,10 +467,73 @@ class TopicDialog(QDialog):
         if not name:
             self.status.setText(self.t("choose_tags_or_use_an_example","Name the filter and add tags or a positive example."))
 
-    def add_tag(self):
+    def change_scope(self, library):
+        self.scope.blockSignals(True)
+        self.scope.clear()
+        if library:
+            self.safe.setChecked(True)
+        for n in (50, 200, 0):
+            if not library and n and n >= len(self.paths):
+                continue
+            if library and not n:
+                text = self.t("all_indexed","All indexed images")
+            elif n:
+                text = self.t("sample","Sample · {n}").format(n=n)
+            else:
+                text = self.t("all","Full set · {n}").format(n=len(self.paths))
+            self.scope.addItem(text, n)
+        self.scope.blockSignals(False)
+        if hasattr(self, "fields"):
+            self.clear_hits()
+
+    def change_kind(self, character):
+        self.clear_hits()
+        self.tags.clear()
+        self.options.clear()
+        self.names = self.engine.characters if character else self.general_names
+        self.options.addItems(sorted(self.names))
+        self.options.setCurrentIndex(-1)
+        self.options.clearEditText()
+        if character:
+            self.status.setText(self.t("character_hint","Choose a character or use a reference. Confirm examples from different artists to refine the profile."))
+
+    def describe_filter(self):
+        description, ok = QInputDialog.getText(self, self.describe.text(),
+            self.t("describe_prompt","Describe the subject and exceptions. Only this text goes to LM Studio on 127.0.0.1:1234."))
+        if not ok or not description.strip():
+            return
+        names = set(self.names)
+        character = bool(self.kind.currentIndex())
+        self.status.setText(self.t("suggesting","Asking the local model for tags…"))
+        def suggest(_):
+            result = suggest_tags(description,names,character)
+            if result is None:
+                return basic_tags(description,names,character), None
+            return result
+        self.run_task(suggest, self.suggested)
+
+    def suggested(self, result):
+        if result is None:
+            self.status.setText(self.t("no_model","No valid reply. Check the local model and server on port 1234."))
+            return
+        tags, unknown = result
+        if tags:
+            self.clear_hits()
+            current = [t.strip() for t in self.tags.text().split(",") if t.strip()]
+            self.tags.setText(", ".join(dict.fromkeys(current + tags)))
+        message = self.t("suggest_review","Review the suggested tags before saving.") if tags else self.t("no_tags","No matching tags. Try a reference image.")
+        if unknown is None:
+            message = self.t("basic_mode","Basic vocabulary only. Check LM Studio for free text.") + " " + message
+        if unknown:
+            message += " " + self.t("ignored","Ignored: ") + ", ".join(unknown)
+        self.status.setText(message)
+
+    def add_tag(self, exclude=False):
         tag = self.options.currentText().strip()
         if tag in self.names:
             self.clear_hits()
+            if exclude:
+                tag = "except:" + tag
             self.tags.setText((self.tags.text().strip(", ") + ", " + tag).lstrip(", "))
 
     def clear_hits(self):
@@ -470,7 +554,8 @@ class TopicDialog(QDialog):
     def scan(self, save_only=False):
         name = self.name.text().strip()
         tags = list(dict.fromkeys(t.strip() for t in self.tags.text().split(",") if t.strip()))
-        bad = [t for t in tags if t not in self.names]
+        bad = [t for t in tags if t.removeprefix("except:") not in self.names
+               or "except:" + t in tags]
         if not name:
             self.status.setText(self.t("missing_name","Enter a name for the new filter."))
             self.name.setFocus()
@@ -486,7 +571,7 @@ class TopicDialog(QDialog):
         self.config = (name,tags,self.note.text(),self.cut.value())
         previous = self.previous.isChecked()
         seed = self.seed if self.example.isChecked() and not previous else None
-        if existing < 0 and not tags and not seed:
+        if existing < 0 and not any(not t.startswith("except:") for t in tags) and not seed:
             self.status.setText(self.t("add_a_tag_or_positive_example",'Add a tag or positive example'))
             return
         self.clear_hits()
@@ -500,10 +585,27 @@ class TopicDialog(QDialog):
         self.bar.setValue(0)
         self.bar.show()
         config = self.config
-        self.run_task(lambda job:self.engine.scan(config,paths,seed,job.isInterruptionRequested,
-                                                 job.progress.emit,previous,collect_all=True),self.results)
+        library = self.library.isChecked() and not save_only
+        service = self.parent()._service
+        limit = 0 if previous else self.scope.currentData()
+        character = bool(self.kind.currentIndex())
+        if library:
+            self.bar.setRange(0,0)
+            self.status.setText(self.t("reading_library","Reading the library index…"))
+
+        def analyze(job):
+            inputs = library_images(service, limit, job.isInterruptionRequested) if library else paths
+            if inputs is None:
+                return "cancelled_before_save"
+            job.total = len(inputs)
+            return self.engine.scan(config,inputs,seed,job.isInterruptionRequested,
+                job.progress.emit,previous,collect_all=True,character=character)
+        self.run_task(analyze,self.results)
 
     def results(self,result):
+        if result == "cancelled_before_save":
+            self.status.setText(self.t("cancelled_library","Stopped before saving the filter."))
+            return
         name,tags,note,cut = self.config
         config = (name,json.dumps(tags),note,cut)
         self.topics.blockSignals(True)
@@ -618,7 +720,7 @@ class TopicDialog(QDialog):
 
     def vote(self,v,discard=False):
         if (not self.reviewed or self.job or self.hits.currentRow() < 0
-                or (discard and self.safe.isChecked())):
+                or (discard and (self.safe.isChecked() or self.library.isChecked()))):
             return
         _,path,sha,_ = self.rows[self.current_index()]
         value = self.reviewed

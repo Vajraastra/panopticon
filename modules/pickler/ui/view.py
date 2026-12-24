@@ -720,7 +720,7 @@ class PicklerView(StandardToolLayout):
     # ── Menú contextual (acción primaria error-proof) ─────────────────
     def open_topics(self, from_image=False):
         if (self._closing or self._worker or self._apply_recovery or self._topic_dialog
-                or not self._images):
+                or (not self._images and self._service is None)):
             return
         from .topics import TopicDialog
         paths = tuple(path for path in self._images if not is_archive(path))
@@ -971,7 +971,7 @@ class PicklerView(StandardToolLayout):
         for name in ('_btn_open','_recent_list','_btn_dest','_rb_move','_rb_copy','_rb_discard','_btn_recovery'):
             widget=getattr(self,name,None)
             if widget:widget.setEnabled(enabled)
-        self._btn_topics.setEnabled(enabled and bool(self._images) and self._apply_recovery is None)
+        self._btn_topics.setEnabled(enabled and (bool(self._images) or self._service is not None) and self._apply_recovery is None)
         self._canvas.setEnabled(enabled)
         self._btn_primary.setEnabled(enabled and bool(self._images) and self._decision_ready)
         self._btn_skip.setEnabled(enabled and bool(self._images))
