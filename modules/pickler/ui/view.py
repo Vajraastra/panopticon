@@ -303,6 +303,11 @@ class PicklerView(StandardToolLayout):
         self._btn_topics.setToolTip(self.tr("tool.pickler.topic.open_help", "Rank the loaded images using saved topics or examples."))
         self._btn_topics.clicked.connect(self.open_topics)
         lay.addWidget(self._btn_topics)
+        self._btn_sets = QPushButton(self.tr("tool.pickler.sets.title", "Similar sets"))
+        self._btn_sets.setToolTip(self.tr("tool.pickler.sets.open_tip",
+            "Group variants of the same illustration in the current set. Archives are excluded."))
+        self._btn_sets.clicked.connect(self.open_sets)
+        lay.addWidget(self._btn_sets)
 
         self._recent_label = self._section_label(self.tr("pickler.recent", "Recent"))
         lay.addWidget(self._recent_label)
@@ -718,6 +723,23 @@ class PicklerView(StandardToolLayout):
                 self._event_bus.publish('library_changed', folder)
 
     # ── Menú contextual (acción primaria error-proof) ─────────────────
+    def open_sets(self):
+        if self._closing or self._worker or self._apply_recovery or self._topic_dialog:
+            return
+        from .variants import VariantDialog
+        paths = tuple(path for path in self._images if not is_archive(path))
+        dialog = VariantDialog(self, paths)
+        self._topic_dialog = dialog
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            self._topic_dialog = None
+            self._dialogs.remove(dialog)
+            dialog.deleteLater()
+            self._refresh_view()
+            self._update_counters()
+
     def open_topics(self, from_image=False):
         if (self._closing or self._worker or self._apply_recovery or self._topic_dialog
                 or (not self._images and self._service is None)):
@@ -974,6 +996,7 @@ class PicklerView(StandardToolLayout):
         for name in ('_btn_open','_recent_list','_btn_dest','_rb_move','_rb_copy','_rb_discard','_btn_recovery'):
             widget=getattr(self,name,None)
             if widget:widget.setEnabled(enabled)
+        self._btn_sets.setEnabled(enabled and len(self._images) > 1 and self._apply_recovery is None)
         self._btn_topics.setEnabled(enabled and (bool(self._images) or self._service is not None) and self._apply_recovery is None)
         self._canvas.setEnabled(enabled)
         self._btn_primary.setEnabled(enabled and bool(self._images) and self._decision_ready)

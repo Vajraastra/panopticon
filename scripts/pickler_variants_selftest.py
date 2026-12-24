@@ -1,0 +1,97 @@
+"""Isolated variant grouping and Pickler batch decision tests."""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+from PIL import Image, ImageDraw
+from PySide6.QtWidgets import QApplication, QMenu
+from modules.pickler.module import PicklerModule
+from modules.pickler.ui.variants import VariantDialog
+from modules.pickler.logic.variants import find_sets
+
+
+def wait():
+    end=time.monotonic()+10
+    while dialog.job or (dialog.exiting and dialog.isVisible()):
+        app.processEvents()
+        time.sleep(.005)
+        assert time.monotonic()<end,dialog.status.text()
+    app.processEvents()
+
+
+if __name__=="__main__":
+    app=QApplication([])
+    with tempfile.TemporaryDirectory() as directory:
+        root=Path(directory)
+        paths=[]
+        for i in range(6):
+            pic=Image.new("RGB",(400,500),"ivory")
+            draw=ImageDraw.Draw(pic)
+            if i<3:
+                draw.ellipse((51,40,350,340),"tan","black",6)
+                draw.rectangle((106,330,306,480),"navy")
+                draw.ellipse((125,134,164,170),"black")
+                draw.ellipse((245,134,284,170),"black")
+                draw.arc((172,208,253,256),i*45,180+i*45,"red",6)
+            elif i<5:
+                draw.polygon([(180,30),(20,370),(360,420)],"teal")
+                draw.ellipse((125,134,164,170),"blue" if i==3 else "orange")
+            else:
+                draw.rectangle((10,60,300,310),"navy")
+            p=root/f"img-{i}.png"
+            pic.save(p)
+            paths.append(p)
+        broken=root/"unreadable.png"
+        broken.write_bytes(b"not an image")
+        groups, skipped=find_sets(paths+[broken],False,lambda:False,lambda *a:None)
+        assert [[v.path for v in g] for g in groups]==[paths[:3],paths[3:5]]
+        assert skipped==[broken]
+        assert find_sets(paths,False,lambda:True,lambda *a:None) is None
+        module=PicklerModule()
+        module.on_load({})
+        view=module.get_view()
+        view._images=paths.copy()
+        dialog=VariantDialog(view,tuple(paths))
+        dialog.show()
+        dialog.scan.click()
+        wait()
+        assert dialog.ready and len(dialog.groups)==2 and dialog.hits.count()==3
+        for i in (0,2):
+            dialog.hits.item(i).setSelected(True)
+        dialog.context_menu(dialog.hits.visualItemRect(dialog.hits.item(0)).center())
+        menu=next(m for m in dialog.findChildren(QMenu) if m.isVisible())
+        menu.actions()[1].trigger()
+        menu.close()
+        assert len(dialog.pending)==2 and not view._staged
+        dialog.cancel_mark.click()
+        assert not view._staged
+        dialog.request_marks([0,2])
+        dialog.confirm.click()
+        wait()
+        assert view._images==[paths[1]]+paths[3:] and view._pending_counts["discard"]==2
+        dialog.undo.click()
+        wait()
+        assert view._images==paths and not view._staged
+        dialog.request_marks([0,1,2])
+        dialog.confirm.click()
+        wait()
+        assert view._images==paths[3:] and dialog.hits.count()==2
+        dialog.undo.click()
+        wait()
+        assert view._images==paths and view._pending_counts["discard"]==0
+        dialog.request_marks([0,1,2])
+        paths[1].with_suffix(".txt").write_text("changed")
+        dialog.confirm.click()
+        wait()
+        assert not view._staged and view._images==paths
+        assert all(p.exists() for p in paths)
+        dialog.reject()
+        wait()
+        view.shutdown()
+        while not view.shutdown_ready():
+            app.processEvents()
+        print("OK: groups, selection, whole set, cancellation, batch undo, caption change")
