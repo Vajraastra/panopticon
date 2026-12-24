@@ -173,7 +173,7 @@ if __name__ == "__main__":
                 '{"include":["foot_focus","barefoot"],"exclude":["shoes"]}'}]}
             assert suggest_tags("focus",{"foot_focus","barefoot","shoes"}) == (
                 ["foot_focus","except:shoes"], ["barefoot"])
-        engine.infer = lambda raw: np.array([.2,.3,.95,.1 if Path(raw.name) != bigger[0] else .9],dtype="<f2")
+        engine.infer = lambda raw: np.array([.01,.3,.95,.1 if Path(raw.name) != bigger[0] else .9],dtype="<f2")
         dialog.scope.setCurrentIndex(dialog.scope.count()-1)
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
@@ -188,7 +188,38 @@ if __name__ == "__main__":
         dialog.topics.setCurrentIndex(3)
         assert dialog.kind.currentIndex()==1 and not dialog.kind.isEnabled()
         assert dialog.tags.text()=="hero, except:rival"
-        dialog.reject()
+        dialog.block.click()
+        wait(lambda: not dialog.job)
+        assert "hero profile" in engine.blocked and dialog.block.isChecked()
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==64 and dialog.rows[0][0]==1.0
+        dialog.condition.setCurrentIndex(dialog.condition.findData("blue"))
+        dialog.go.click()
+        wait(lambda: not dialog.job)
+        assert [r[1] for r in dialog.rows] == [chosen]
+        dialog.condition.setCurrentIndex(0)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert not dialog.discard_only.isEnabled()
+        dialog.library.setChecked(False)
+        dialog.scope.setCurrentIndex(dialog.scope.count()-1)
+        dialog.safe.setChecked(False)
+        dialog.go.click()
+        wait(lambda: dialog.discard_only.isEnabled())
+        with patch.object(engine, "vote", side_effect=AssertionError("unexpected vote")):
+            decide(dialog.discard_only, 1)
+        assert len(view._staged)==1 and not dialog.job
+        dialog.curate.click()
+        assert not dialog.handoff
+        view._undo()
+        dialog.library.setChecked(True)
+        dialog.scope.setCurrentIndex(dialog.scope.count()-1)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        expected = tuple(r[1] for r in dialog.rows)
+        dialog.curate.click()
+        assert dialog.handoff == expected and len(expected)==64 and not view._staged
         wait(lambda: not dialog.isVisible())
         dialog = TopicDialog(view,(),None,_load_pickler_preview,False,engine)
         dialog.show()
@@ -201,9 +232,15 @@ if __name__ == "__main__":
         wait(view.shutdown_ready)
         engine = TopicIndex(root)
         assert "test" in [r[0] for r in engine.setup()[0]]
-        assert "hero profile" in engine.profiles
+        assert "hero profile" in engine.profiles and "hero profile" in engine.blocked
+        assert len(engine.scan(("other",["blue"],"",5),bigger,None,lambda:False,
+            lambda *args:None)[0])==1
+        assert engine.ignored == 64
+        engine.set_blocked("hero profile",False)
+        assert len(engine.scan(("other",["blue"],"",5),bigger,None,lambda:False,
+            lambda *args:None)[0])==65
         assert len(engine.scan(("hero profile",[],"",35),bigger,None,lambda:False,
-            lambda *args:None,character=True)[0])==64
+            lambda *args:None,character=True)[0])==65
         print("OK: character profiles, library scope, suggestions, exceptions and guarded votes")
         result = engine.scan(("test",[], "",0),paths,None,lambda:False,lambda *args:None)
         assert result == ([],0,4), result

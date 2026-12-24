@@ -122,6 +122,7 @@ class TopicDialog(QDialog):
         super().__init__(parent)
         self.engine = index or TopicIndex()
         self.paths, self.seed = paths, seed
+        self.handoff = ()
         self.reviewed = None
         self.job = None
         self.exiting = False
@@ -211,6 +212,7 @@ class TopicDialog(QDialog):
         scope = QHBoxLayout()
         layout.addLayout(scope)
         self.scope = QComboBox()
+        self.scope.setSizeAdjustPolicy(QComboBox.AdjustToContents)
         self.change_scope(False)
         self.scope.setToolTip(self.t("scope_tip","Repeatable sample of the loaded set. Saved examples remain available across sets."))
         self.scope.currentIndexChanged.connect(self.clear_hits)
@@ -288,6 +290,25 @@ class TopicDialog(QDialog):
         scroll.setFixedWidth(264)
         panel = QWidget()
         guide = QVBoxLayout(panel)
+        self.character_title = section(self.t("character_tools","Character search"))
+        guide.addWidget(self.character_title)
+        self.block = QCheckBox(self.t("block","Ignore in other searches"))
+        self.block.setToolTip(self.t("block_tip","Saved immediately. Uses the saved score (35 if zero). Direct searches and example review remain available."))
+        self.block.clicked.connect(self.toggle_block)
+        guide.addWidget(self.block)
+        self.condition = QComboBox()
+        self.condition.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.condition.setMinimumContentsLength(10)
+        self.condition.addItem(self.t("any_topic","Any topic"), None)
+        self.condition.setToolTip(self.t("condition_tip","Require the character AND this saved topic. Uses the topic's saved score (35 if zero)."))
+        self.condition.currentIndexChanged.connect(self.clear_hits)
+        guide.addWidget(self.condition)
+        self.curate = self.button(guide,self.t("curate","Open results in Pickler"),
+            self.t("curate_tip","Replace the current set with all remaining results across pages for individual review. No files are moved."),self.open_results)
+        self.character_help = hint(self.t("character_help","Choose a topic to narrow the search. Review files individually in Pickler to keep or discard them."))
+        guide.addWidget(self.character_help)
+        self.block_info = hint("")
+        guide.addWidget(self.block_info)
         guide.addWidget(section(self.t("review_title", "Review with right-click")))
         guide.addWidget(hint(self.t("review_help", "Right-click a thumbnail or the preview. Wait for the preview before voting.")))
 
@@ -316,11 +337,27 @@ class TopicDialog(QDialog):
         self.menu.addSeparator()
         self.discard = action("present_mark_discard", "Positive + mark for discard", "save_a_positive_and_stage_in",
             "Save a positive. Applying or closing Pickler moves the file to discarded.", lambda: self.vote(1, True))
+        self.discard_only = self.menu.addAction(self.t("discard_only","Mark discard without voting"))
+        self.discard_only.setToolTip(self.t("discard_only_tip","Stage this file in Pickler without changing the character profile."))
+        self.discard_only.triggered.connect(lambda: self.apply_choice(lambda: self.vote(None,True)))
         self.mode_hint = hint("")
         guide.addWidget(self.mode_hint)
         guide.addStretch()
         scroll.setWidget(panel)
         body.addWidget(scroll)
+
+    def toggle_block(self, checked):
+        name = self.topics.currentText()
+        self.run_task(lambda _: self.engine.set_blocked(name,checked), lambda _: self.enable())
+
+    def open_results(self):
+        if self.job or self.exiting or not self.rows or self.previous.isChecked():
+            return
+        if self.parent()._staged:
+            self.status.setText(self.t("pending_marks","Apply or undo pending marks in Pickler before replacing the set."))
+            return
+        self.handoff = tuple(row[1] for row in self.rows)
+        self.reject()
 
     def open_tile_menu(self, pos):
         item = self.hits.itemAt(pos)
@@ -416,6 +453,20 @@ class TopicDialog(QDialog):
         for w in self.fields+[self.go,self.hits]:
             w.setEnabled(free)
         creating = self.topics.currentIndex() <= 0
+        character = bool(self.kind.currentIndex())
+        for widget in (self.character_title, self.block, self.condition, self.curate, self.character_help):
+            widget.setVisible(character)
+        self.discard_only.setVisible(character)
+        self.discard_only.setEnabled(character and free and self.reviewed is not None
+                                     and not self.safe.isChecked() and not self.library.isChecked())
+        self.block.setEnabled(free and not creating)
+        self.block.setChecked(not creating and self.topics.currentText() in self.engine.blocked)
+        searching = free and not self.previous.isChecked()
+        self.condition.setEnabled(searching and self.condition.count() > 1)
+        self.curate.setEnabled(searching and bool(self.rows))
+        ignored = sorted(self.engine.blocked - {self.topics.currentText()})
+        self.block_info.setVisible(bool(ignored) and not self.previous.isChecked())
+        self.block_info.setText(self.t("blocked_list","Ignored characters: ") + ", ".join(ignored))
         self.kind.setEnabled(free and creating)
         self.library.setEnabled(free and (bool(self.paths) or not self.library.isChecked()) and self.parent()._service is not None)
         self.safe.setEnabled(free and not self.library.isChecked())
@@ -449,10 +500,13 @@ class TopicDialog(QDialog):
         self.topics.addItem(self.t("new_topic",'New topic'))
         for config in configs:
             self.topics.addItem(config[0],config)
+            if config[0] not in self.engine.profiles:
+                self.condition.addItem(config[0],config[0])
         self.example.setChecked(bool(self.seed and self.from_image))
         self.status.setText(self.t("choose_tags_or_use_an_example",'Choose tags or use an example. Only general WD tags contribute to similarity.'))
 
     def choose(self):
+        self.condition.setCurrentIndex(0)
         self.previous.setChecked(False)
         self.options.setCurrentIndex(-1)
         self.options.clearEditText()
@@ -464,7 +518,9 @@ class TopicDialog(QDialog):
         self.tags.setText(", ".join(json.loads(tags)))
         self.cut.setValue(cut)
         self.example.setChecked(False)
-        if not name:
+        if name:
+            self.status.clear()
+        else:
             self.status.setText(self.t("choose_tags_or_use_an_example","Name the filter and add tags or a positive example."))
 
     def change_scope(self, library):
@@ -487,6 +543,7 @@ class TopicDialog(QDialog):
             self.clear_hits()
 
     def change_kind(self, character):
+        self.condition.setCurrentIndex(0)
         self.clear_hits()
         self.tags.clear()
         self.options.clear()
@@ -589,6 +646,7 @@ class TopicDialog(QDialog):
         service = self.parent()._service
         limit = 0 if previous else self.scope.currentData()
         character = bool(self.kind.currentIndex())
+        required = self.condition.currentData() if character and not save_only else None
         if library:
             self.bar.setRange(0,0)
             self.status.setText(self.t("reading_library","Reading the library index…"))
@@ -599,7 +657,7 @@ class TopicDialog(QDialog):
                 return "cancelled_before_save"
             job.total = len(inputs)
             return self.engine.scan(config,inputs,seed,job.isInterruptionRequested,
-                job.progress.emit,previous,collect_all=True,character=character)
+                job.progress.emit,previous,collect_all=True,character=character,required_topic=required)
         self.run_task(analyze,self.results)
 
     def results(self,result):
@@ -612,6 +670,8 @@ class TopicDialog(QDialog):
         i = self.topics.findText(name)
         if i<0:
             self.topics.addItem(name,config)
+            if name not in self.engine.profiles:
+                self.condition.addItem(name,name)
             i = self.topics.count()-1
         self.topics.setItemData(i,config)
         self.topics.setCurrentIndex(i)
@@ -638,6 +698,9 @@ class TopicDialog(QDialog):
         self.render_page()
         self.status.setText(self.t("summary","{name} · {n} candidates / {total} files · {failed} skipped · {seconds:.1f} s · adjust the score or rescan after feedback").format(
             name=self.active,n=len(self.rows),total=self.total,failed=self.failed,seconds=self.seconds))
+
+        if self.engine.ignored:
+            self.status.setText(self.status.text() + self.t("blocked_count"," · {n} ignored by character").format(n=self.engine.ignored))
 
     def change_page(self,delta):
         self.page += delta
@@ -734,7 +797,10 @@ class TopicDialog(QDialog):
                     self.seed = None
                     self.example.setChecked(False)
             self.advance()
-        self.run_task(lambda _:self.engine.vote(self.active,sha,v),saved)
+        if v is None and discard:
+            saved(None)
+        else:
+            self.run_task(lambda _:self.engine.vote(self.active,sha,v),saved)
 
     def advance(self):
         i = self.hits.currentRow()

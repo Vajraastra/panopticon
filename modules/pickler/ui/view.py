@@ -732,12 +732,15 @@ class PicklerView(StandardToolLayout):
         self._dialogs.append(dialog)
         try:
             dialog.exec()
+            handoff = dialog.handoff
         finally:
             self._topic_dialog = None
             self._dialogs.remove(dialog)
             dialog.deleteLater()
             self._refresh_view()
             self._update_counters()
+        if handoff:
+            self.load_images(list(handoff))
 
     def stage_topic(self, path, value):
         if self._closing or self._worker or path not in self._images or Path(value["path"]) != path:

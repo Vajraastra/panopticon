@@ -49,6 +49,7 @@ class TopicIndex:
         root = Path(root or ProjectPaths.root())
         self.folder = root / "models/wd_tagger/eva02-large-v3"
         self.database = root / "data/visual_topics.db"
+        self.blocked = set()
         self.session = None
         self.issues = []
         self.samples = {}
@@ -60,6 +61,7 @@ class TopicIndex:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS topics(
                 name TEXT PRIMARY KEY, tags TEXT, note TEXT, cutoff INTEGER);
+            CREATE TABLE IF NOT EXISTS blocked_characters(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS character_filters(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS examples(
                 name TEXT, sha TEXT, vote INTEGER, PRIMARY KEY(name,sha));
@@ -84,6 +86,7 @@ class TopicIndex:
         stat = model.stat()
         self.version = f"wd-general-v1:{stat.st_size}:{stat.st_mtime_ns}:{hashlib.sha256(labels).hexdigest()}"
         with closing(self.open()) as db:
+            self.blocked = {row[0] for row in db.execute("SELECT name FROM blocked_characters")}
             self.general_version = self.version
             self.profiles = {row[0] for row in db.execute("SELECT name FROM character_filters")}
             return list(db.execute("SELECT * FROM topics ORDER BY name COLLATE NOCASE")), self.names
@@ -157,6 +160,15 @@ class TopicIndex:
                                    (self.version,sha,json.dumps(plan),total))
                     db.execute("INSERT OR IGNORE INTO features VALUES(?,?,?)",
                                (self.version, sha, vector.tobytes()))
+            if self.character and self.cache_general:
+                # A vote in a topic search with character blocks needs the general vector.
+                with db:
+                    if sample or path in self.samples:
+                        db.execute("""INSERT OR IGNORE INTO sampling
+                                      SELECT ?,sha,frames,total FROM sampling WHERE version=? AND sha=?""",
+                                   (self.general_version,self.version,sha))
+                    db.execute("INSERT OR IGNORE INTO features VALUES(?,?,?)",
+                               (self.general_version, sha, vector[:len(self.names)].tobytes()))
             return sha, identity, vector.astype(np.float32)
 
     def vote(self, name, sha, value):
@@ -166,12 +178,71 @@ class TopicIndex:
             else:
                 db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,?)", (name, sha, value))
 
-    def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False, character=False):
+    def set_blocked(self, name, enabled):
+        if name not in self.profiles:
+            raise ValueError("unknown_character")
+        with closing(self.open()) as db, db:
+            if enabled:
+                db.execute("INSERT OR IGNORE INTO blocked_characters VALUES(?)", (name,))
+            else:
+                db.execute("DELETE FROM blocked_characters WHERE name=?", (name,))
+        if enabled:
+            self.blocked.add(name)
+        else:
+            self.blocked.discard(name)
+
+    def _examples(self, db, name, character):
+        version = self.general_version + (":character-v1" if character else "")
+        votes = dict(db.execute("SELECT sha,vote FROM examples WHERE name=?", (name,)))
+        sums = {}
+        for vote, blob in db.execute("""SELECT vote,vector FROM examples JOIN features USING(sha)
+                                       WHERE name=? AND version=?""", (name, version)):
+            v = np.frombuffer(blob, "<f2").astype(np.float32)
+            if character:
+                v = v * self.weights
+            sums[vote] = sums.get(vote, 0) + unit(v)
+        pos, neg = (unit(sums[k]) if k in sums else None for k in (1, 0))
+        return votes, pos, neg
+
+    def _score(self, vector, columns, pos, neg, character):
+        if not character:
+            return rank(vector[:len(self.names)], columns, pos, neg)
+        weighted = vector * self.weights
+        similarity = rank(weighted, [], pos, neg)
+        confidence = rank(vector, columns, None, None)
+        if neg is not None:
+            confidence *= 1 - 0.5 * max(0., float(unit(weighted) @ neg))
+        return max(confidence, similarity)
+
+    def _condition(self, db, name, character):
+        raw, cutoff = db.execute("SELECT tags,cutoff FROM topics WHERE name=?", (name,)).fetchone()
+        tags = json.loads(raw)
+        vocab = self.characters if character else self.names
+        offset = len(self.names) if character else 0
+        include = [offset + vocab.index(t) for t in tags if not t.startswith("except:")]
+        exclude = [offset + vocab.index(t[7:]) for t in tags if t.startswith("except:")]
+        votes, pos, neg = self._examples(db, name, character)
+
+        def matches(digest, vector):
+            if exclude and np.max(vector[exclude]) >= 0.5:
+                return False
+            if digest in votes:
+                return bool(votes[digest])
+            if not include and pos is None:
+                return False
+            # Zero is a review setting. It must never block an entire library.
+            threshold = cutoff or 35
+            return self._score(vector, include, pos, neg, character) * 100 >= threshold
+        return matches
+
+    def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False,
+             character=False, required_topic=None):
         self.issues = []
         self.samples = {}
         self.stopping = stop
         name, tags, note, cutoff = config
         self.character = character
+        self.cache_general = not character
         self.version = self.general_version + (":character-v1" if character else "")
         names = self.characters if character else self.names
         offset = len(self.names) if character else 0
@@ -195,15 +266,14 @@ class TopicIndex:
                     self.profiles.add(name)
                 if seed:
                     db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,1)", (name, sha))
-            votes = dict(db.execute("SELECT sha,vote FROM examples WHERE name=?", (name,)))
-            sums = {}
-            for vote, blob in db.execute("""SELECT vote,vector FROM examples JOIN features USING(sha)
-                                           WHERE name=? AND version=?""", (name, self.version)):
-                v = np.frombuffer(blob, "<f2").astype(np.float32)
-                if character:
-                    v = v * self.weights
-                sums[vote] = sums.get(vote, 0) + unit(v)
-            pos, neg = (unit(sums[k]) if k in sums else None for k in (1, 0))
+            votes, pos, neg = self._examples(db, name, character)
+            blocks = [] if previous else [self._condition(db, n, True) for n in self.blocked if n != name]
+            required = (self._condition(db, required_topic, False)
+                        if character and required_topic and not previous else None)
+            if blocks and not character:
+                self.character = True
+                self.version = self.general_version + ":character-v1"
+            self.ignored = 0
             if not previous and not columns and pos is None:
                 return "seed"
             matched = 0
@@ -224,18 +294,16 @@ class TopicIndex:
                     if digest in votes:
                         results.append((votes[digest], path, digest, identity))
                     continue
-                if digest in votes:
+                if digest in votes and (not character or not votes[digest]):
                     continue
                 if exceptions and np.max(vector[exceptions]) >= 0.5:
                     continue
-                if character:
-                    similarity = rank(vector * self.weights, [], pos, neg)
-                    confidence = rank(vector, columns, None, None)
-                    score = max(confidence, similarity)
-                    if neg is not None and confidence >= similarity:
-                        score *= 1 - 0.5 * max(0., float(unit(vector * self.weights) @ neg))
-                else:
-                    score = rank(vector, columns, pos, neg)
+                if any(matches(digest, vector) for matches in blocks):
+                    self.ignored += 1
+                    continue
+                if required and not required(digest, vector):
+                    continue
+                score = 1.0 if digest in votes else self._score(vector, columns, pos, neg, character)
                 matched += int(score * 100 >= cutoff)
                 if collect_all or score * 100 >= cutoff:
                     results.append((score, path, digest, identity))
