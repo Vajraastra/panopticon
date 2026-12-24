@@ -46,6 +46,18 @@ if __name__ == "__main__":
                              _load_pickler_preview,True,engine)
         dialog.show()
         wait(lambda: dialog.ready)
+        def decide(action, row=None):
+            if row is None:
+                row = dialog.hits.currentRow()
+            tile = dialog.hits.item(row)
+            dialog.hits.scrollToItem(tile)
+            pos = dialog.hits.visualItemRect(tile).center()
+            dialog.hits.customContextMenuRequested.emit(pos)
+            assert dialog.menu.isVisible() and dialog.hits.currentRow() == row
+            wait(action.isEnabled)
+            assert Path(dialog.reviewed["path"]) == dialog.rows[dialog.current_index()][1]
+            action.trigger()
+
         dialog.name.setText("test")
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
@@ -55,11 +67,12 @@ if __name__ == "__main__":
         dialog.vote(1, True)
         assert not view._staged
         dialog.safe.setChecked(False)
-        dialog.no.click()
+        decide(dialog.no, 1)
         wait(lambda: dialog.yes.isEnabled())
-        dialog.yes.click()
+        assert paths[2] not in [r[1] for r in dialog.rows]
+        decide(dialog.yes)
         wait(lambda: dialog.discard.isEnabled())
-        dialog.discard.click()
+        decide(dialog.discard)
         wait(lambda: not dialog.job)
         assert len(view._staged)==1 and len(view._images)==3
         assert all(path.exists() for path in paths)
@@ -69,7 +82,7 @@ if __name__ == "__main__":
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
         assert len(dialog.rows)==3
-        dialog.no.click()
+        decide(dialog.no)
         wait(lambda: not dialog.job)
         names = tuple(range(10000))
         assert len(sample_paths(names,50)) == 50
@@ -84,9 +97,23 @@ if __name__ == "__main__":
         dialog.scope.setCurrentIndex(0)
         dialog.paths = tuple(bigger)
         view._images = bigger.copy()
-        dialog.topics.setCurrentIndex(0)
+        assert dialog.name.isHidden()
+        dialog.new_filter.click()
+        assert not dialog.name.isHidden() and not dialog.name.text()
+        assert not dialog.tags.text() and not dialog.previous.isChecked()
+        assert not dialog.example.isChecked() and not dialog.rows
+        dialog.name.setText("test")
+        dialog.save_filter.click()
+        assert not dialog.job and dialog.topics.currentIndex() == 0
         dialog.name.setText("blue")
         dialog.tags.setText("red")
+        dialog.save_filter.click()
+        wait(lambda: not dialog.job)
+        assert dialog.topics.currentText()=="blue" and not dialog.rows
+        dialog.topics.setCurrentIndex(1)
+        assert dialog.name.text()=="test" and not dialog.tags.text()
+        dialog.topics.setCurrentIndex(2)
+        assert dialog.tags.text()=="red"
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
         assert len(dialog.rows)==50 and dialog.hits.count()==12
@@ -105,8 +132,13 @@ if __name__ == "__main__":
             dialog.forward.click()
         wait(lambda: dialog.yes.isEnabled())
         assert dialog.hits.count()==5
+        dialog.image.customContextMenuRequested.emit(dialog.image.rect().center())
+        assert dialog.menu.isVisible()
+        dialog.skip.trigger()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==64 and not view._staged
         chosen = dialog.rows[60][1]
-        dialog.discard.click()
+        decide(dialog.discard)
         wait(lambda: not dialog.job)
         assert view._staged[0]["path"]==chosen
         view._undo()

@@ -4,15 +4,15 @@ from pathlib import Path
 import random
 from time import monotonic
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QSize
-from PySide6.QtGui import QPixmap, QIcon
+from PySide6.QtGui import QPixmap, QIcon, QColor, QPen, QPainter
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
+    QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
 
 from core.visual_topics import TopicIndex, reduced_frame
 from core.image_preview import ImagePreview, _identity
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import native_done, start_worker
-from core.components.ui_roles import primary
+from core.components.ui_roles import primary, section, hint
 
 
 PAGE = 12
@@ -82,6 +82,40 @@ class Task(QThread):
             self.error = str(exc) or type(exc).__name__
 
 
+class TopicTile(QStyledItemDelegate):
+    """Keep a fixed hit area even while an icon is loading or absent."""
+    def __init__(self, dialog):
+        super().__init__(dialog.hits)
+        self.dialog = dialog
+
+    def sizeHint(self, option, index):
+        return self.dialog.hits.gridSize()
+
+    def paint(self, painter, option, index):
+        palette = option.palette
+        color = self.dialog.parent()._color
+        selected = bool(option.state & QStyle.State_Selected)
+        edge = color("accent_main", palette.highlight().color().name()) if selected else (
+            color("border_strong", palette.mid().color().name()))
+        rect = option.rect.adjusted(4, 4, -4, -4)
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setBrush(QColor(color("bg_panel", palette.base().color().name())))
+        painter.setPen(QPen(QColor(edge), 3 if selected else 1))
+        painter.drawRoundedRect(rect, 6, 6)
+        footer = option.fontMetrics.height() + 8
+        area = rect.adjusted(6, 6, -6, -footer)
+        painter.setPen(QColor(color("text_primary", palette.text().color().name())))
+        icon = index.data(Qt.DecorationRole)
+        if icon and not icon.isNull():
+            icon.paint(painter, area, Qt.AlignCenter)
+        else:
+            painter.drawText(area, Qt.AlignCenter, index.data(Qt.UserRole) or "…")
+        painter.drawText(rect.adjusted(3, rect.height()-footer, -3, -2),
+                         Qt.AlignCenter, index.data())
+        painter.restore()
+
+
 class TopicDialog(QDialog):
     def __init__(self, parent, paths, seed, loader, from_image=False, index=None):
         super().__init__(parent)
@@ -98,7 +132,7 @@ class TopicDialog(QDialog):
         self.preview = ImagePreview(lambda _: MetadataBundle(), self, loader=preview_loader)
         self.preview.result.connect(self.show_image)
         self.setWindowTitle(self.t("visual_topics",'Visual topics'))
-        self.resize(1170, 780)
+        self.resize(1260, 800)
         self.page = 0
         self.pool = []
         self.generation = 0
@@ -114,13 +148,18 @@ class TopicDialog(QDialog):
         controls = QHBoxLayout()
         layout.addLayout(controls)
         self.topics = QComboBox()
+        self.topics.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.topics.setMinimumContentsLength(15)
+        controls.addWidget(self.topics, 1)
+        self.topics.setToolTip(self.t("choose_a_saved_filter_or_create","Choose a saved filter or create one"))
+        self.new_filter = self.button(controls, self.t("new_filter", "+ New filter"),
+            self.t("new_tip", "Start with empty fields. Unsaved edits will be cleared."), self.start_filter)
         self.name = QLineEdit()
         self.name.setMaxLength(80)
         self.name.setPlaceholderText(self.t("topic_name",'Topic name'))
         self.note = QLineEdit()
         self.note.setPlaceholderText(self.t("notes_and_exceptions_for_your_reference",'Notes and exceptions (for your reference)'))
-        for w, tip in [(self.topics,self.t("choose_a_saved_filter_or_create",'Choose a saved filter or create one')),
-                       (self.name,self.t("a_different_name_saves_a_separate",'A different name saves a separate filter')),
+        for w, tip in [(self.name,self.t("name_tip","Use a unique name for this filter")),
                        (self.note,self.t("notes_are_not_interpreted_by_the",'Notes are not interpreted by the model'))]:
             controls.addWidget(w, 1)
             w.setToolTip(tip)
@@ -153,7 +192,7 @@ class TopicDialog(QDialog):
         filters.addWidget(self.previous)
         self.previous.toggled.connect(self.clear_hits)
         if seed:
-            self.example.setText(self.example.text() + "  ·  " + seed[0].name.replace("&","&&"))
+            self.example.setToolTip(self.example.toolTip() + "\n" + seed[0].name)
         scope = QHBoxLayout()
         layout.addLayout(scope)
         self.scope = QComboBox()
@@ -192,29 +231,29 @@ class TopicDialog(QDialog):
         self.hits.setMovement(QListView.Static)
         self.hits.setResizeMode(QListView.Adjust)
         self.hits.setIconSize(QSize(130, 116))
-        self.hits.setGridSize(QSize(148, 148))
+        self.hits.setGridSize(QSize(146, 154))
+        self.hits.setItemDelegate(TopicTile(self))
         self.hits.setUniformItemSizes(True)
         self.hits.setSpacing(3)
-        body.addWidget(self.hits, 3)
+        body.addWidget(self.hits, 5)
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignCenter)
         self.image.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Ignored)
-        body.addWidget(self.image, 2)
+        body.addWidget(self.image, 3)
+        self.build_review_menu(body)
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         actions = QHBoxLayout()
         layout.addLayout(actions)
-        self.yes = self.button(actions,self.t("present_keep",'Present · keep'),self.t("teach_a_positive_example_without_moving",'Teach a positive example without moving the file'),lambda:self.vote(1))
-        self.no = self.button(actions,self.t("false_positive",'False positive'),self.t("teach_a_negative_example_for_this",'Teach a negative example for this topic'),lambda:self.vote(0))
-        self.discard = self.button(actions,self.t("present_mark_discard",'Present · mark discard'),self.t("save_a_positive_and_stage_in",'Save a positive and stage in Pickler. Applying or closing Pickler moves it.'),lambda:self.vote(1,True))
-        self.skip = self.button(actions,self.t("skip",'Skip'),self.t("leave_undecided_for_next_scan",'Leave undecided for next scan'),self.advance)
+        self.save_filter = self.button(actions, self.t("save_only", "Save filter"),
+            self.t("save_tip", "Save the filter without scanning the set"), lambda: self.scan(True))
         actions.addStretch()
         self.stop = self.button(actions,self.t("stop",'Stop'),self.t("stop_after_the_current_image_and",'Stop after the current image and keep cached work'),self.cancel)
-        self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Rank still images locally. Excludes archives and previous examples.'),self.scan)
+        self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Save settings and scan images and animations locally.'),lambda: self.scan())
         primary(self.go)
-        self.fields = [self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
+        self.fields = [self.new_filter,self.save_filter,self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
         self.topics.currentIndexChanged.connect(self.choose)
         for field in (self.name, self.tags):
             field.textEdited.connect(self.clear_hits)
@@ -222,6 +261,76 @@ class TopicDialog(QDialog):
         self.ready = False
         self.from_image = from_image
         self.run_task(lambda _: self.engine.setup(),self.loaded)
+
+    def build_review_menu(self, body):
+        self.menu = QMenu(self)
+        self.menu.setToolTipsVisible(True)
+        self.menu_target = None
+        self.hits.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.hits.customContextMenuRequested.connect(self.open_tile_menu)
+        self.image.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.image.customContextMenuRequested.connect(
+            lambda pos: self.open_review_menu(self.image.mapToGlobal(pos)))
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(264)
+        panel = QWidget()
+        guide = QVBoxLayout(panel)
+        guide.addWidget(section(self.t("review_title", "Review with right-click")))
+        guide.addWidget(hint(self.t("review_help", "Right-click a thumbnail or the preview. Wait for the preview before voting.")))
+
+        def action(key, title, tip_key, tip, callback):
+            label = self.t(key, title)
+            help_text = self.t(tip_key, tip)
+            item = self.menu.addAction(label)
+            item.setToolTip(help_text)
+            item.triggered.connect(lambda: self.apply_choice(callback))
+            heading = QLabel(label)
+            heading.setWordWrap(True)
+            font = heading.font()
+            font.setBold(True)
+            heading.setFont(font)
+            guide.addSpacing(4)
+            guide.addWidget(heading)
+            guide.addWidget(hint(help_text))
+            return item
+
+        self.yes = action("present_keep", "Add positive", "teach_a_positive_example_without_moving",
+            "The topic is present. Save an example and keep the file.", lambda: self.vote(1))
+        self.no = action("false_positive", "Mark as negative", "teach_a_negative_example_for_this",
+            "The topic is absent. Save a counterexample and keep the file.", lambda: self.vote(0))
+        self.skip = action("skip", "Skip", "leave_undecided_for_next_scan",
+            "Hide for now without changing any vote.", self.advance)
+        self.menu.addSeparator()
+        self.discard = action("present_mark_discard", "Positive + mark for discard", "save_a_positive_and_stage_in",
+            "Save a positive. Applying or closing Pickler moves the file to discarded.", lambda: self.vote(1, True))
+        self.mode_hint = hint("")
+        guide.addWidget(self.mode_hint)
+        guide.addStretch()
+        scroll.setWidget(panel)
+        body.addWidget(scroll)
+
+    def open_tile_menu(self, pos):
+        item = self.hits.itemAt(pos)
+        if item and not self.job:
+            self.hits.setCurrentItem(item)
+            self.open_review_menu(self.hits.viewport().mapToGlobal(pos))
+
+    def open_review_menu(self, pos):
+        if not self.job and not self.exiting and self.hits.currentRow() >= 0:
+            self.menu_target = (self.generation, self.current_index())
+            self.menu.popup(pos)
+
+    def apply_choice(self, callback):
+        target, self.menu_target = self.menu_target, None
+        if not self.job and not self.exiting and target == (self.generation, self.current_index()):
+            self.menu.close()
+            callback()
+
+    def start_filter(self):
+        self.topics.setCurrentIndex(0)
+        self.name.setFocus()
 
     def t(self,key,default):
         return self.parent().tr("tool.pickler.topic."+key,default)
@@ -292,6 +401,14 @@ class TopicDialog(QDialog):
         free = self.ready and not self.job and not self.exiting
         for w in self.fields+[self.go,self.hits]:
             w.setEnabled(free)
+        creating = self.topics.currentIndex() <= 0
+        self.new_filter.setEnabled(free and not creating)
+        self.name.setVisible(creating)
+        self.save_filter.setVisible(creating)
+        self.previous.setEnabled(free and not creating)
+        self.go.setText(self.t("create_scan","Create and scan") if creating else self.t("save_and_scan","Save and scan"))
+        self.mode_hint.setText(self.t("practice_help","Practice saves examples but blocks discard marks.")
+            if self.safe.isChecked() else self.t("live_help","Discard marks are enabled. Undoing a mark keeps the example."))
         self.report.setEnabled(free and bool(self.engine.samples or self.engine.issues))
         self.back.setEnabled(free and self.page>0)
         self.forward.setEnabled(free and (self.page+1)*PAGE<len(self.rows))
@@ -316,6 +433,9 @@ class TopicDialog(QDialog):
         self.status.setText(self.t("choose_tags_or_use_an_example",'Choose tags or use an example. Only general WD tags contribute to similarity.'))
 
     def choose(self):
+        self.previous.setChecked(False)
+        self.options.setCurrentIndex(-1)
+        self.options.clearEditText()
         self.clear_hits()
         name,tags,note,cut = self.topics.currentData() or ("","[]","",35)
         self.name.setText(name)
@@ -323,7 +443,8 @@ class TopicDialog(QDialog):
         self.tags.setText(", ".join(json.loads(tags)))
         self.cut.setValue(cut)
         self.example.setChecked(False)
-        self.previous.setChecked(False)
+        if not name:
+            self.status.setText(self.t("choose_tags_or_use_an_example","Name the filter and add tags or a positive example."))
 
     def add_tag(self):
         tag = self.options.currentText().strip()
@@ -346,11 +467,15 @@ class TopicDialog(QDialog):
         self.rows = []
         self.enable()
 
-    def scan(self):
+    def scan(self, save_only=False):
         name = self.name.text().strip()
         tags = list(dict.fromkeys(t.strip() for t in self.tags.text().split(",") if t.strip()))
         bad = [t for t in tags if t not in self.names]
-        if not name or bad:
+        if not name:
+            self.status.setText(self.t("missing_name","Enter a name for the new filter."))
+            self.name.setFocus()
+            return
+        if bad:
             self.status.setText(self.t("enter_a_name_and_check_unknown",'Enter a name and check unknown tags: ')+", ".join(bad))
             return
         existing = self.topics.findText(name)
@@ -366,6 +491,9 @@ class TopicDialog(QDialog):
             return
         self.clear_hits()
         paths = self.paths if previous else sample_paths(self.paths,self.scope.currentData())
+        self.save_only = save_only
+        if save_only:
+            paths = ()
         self.total = len(paths)
         self.started = monotonic()
         self.bar.setRange(0, max(1,self.total))
@@ -392,6 +520,9 @@ class TopicDialog(QDialog):
             return
         if result=="seed":
             self.status.setText(self.t("add_a_tag_or_positive_example",'Add a tag or positive example'))
+            return
+        if self.save_only:
+            self.status.setText(self.t("saved","Filter saved: {name}").format(name=name))
             return
         self.pool,self.failed,self.count = result
         self.seconds = monotonic()-self.started
@@ -458,6 +589,8 @@ class TopicDialog(QDialog):
                 self.icons.pop(next(iter(self.icons)))
             self.icons[path,identity] = QIcon(QPixmap.fromImage(scaled))
             self.hits.item(i).setIcon(self.icons[path,identity])
+        elif generation == self.generation:
+            self.hits.item(i).setData(Qt.UserRole, self.t("no_thumb","No preview"))
         self.next_thumb()
 
     def current_index(self):
@@ -484,10 +617,13 @@ class TopicDialog(QDialog):
         self.enable()
 
     def vote(self,v,discard=False):
-        if not self.reviewed or self.job or (discard and self.safe.isChecked()):
+        if (not self.reviewed or self.job or self.hits.currentRow() < 0
+                or (discard and self.safe.isChecked())):
             return
         _,path,sha,_ = self.rows[self.current_index()]
         value = self.reviewed
+        if Path(value["path"]) != path:
+            return
         def saved(_):
             if discard:
                 self.parent().stage_topic(path,value)
