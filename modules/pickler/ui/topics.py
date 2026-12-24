@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 from core.visual_search import basic_tags, library_images, suggest_tags
 from core.visual_topics import TopicIndex, reduced_frame, evaluate
 from core.topic_classifier import MIN_CLASS
+from core.topic_discovery import discover
+from .discovery import DiscoveryDialog
 from core.image_preview import ImagePreview, _identity
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import native_done, start_worker
@@ -120,6 +122,9 @@ class TopicDialog(QDialog):
         engine_ref = self.engine
         def preview_loader(path,metadata,cancel):
             return sampled_preview(path,metadata,cancel,loader,engine_ref.samples)
+        self.discovery_cancelled = False
+        self.discovery_dialog = None
+        self.discovery_loader = preview_loader
         self.preview = ImagePreview(lambda _: MetadataBundle(), self, loader=preview_loader)
         self.preview.result.connect(self.show_image)
         self.setWindowTitle(self.t("visual_topics",'Visual topics'))
@@ -252,6 +257,9 @@ class TopicDialog(QDialog):
             label.setWordWrap(True)
             label.setAlignment(Qt.AlignCenter)
             welcome.addWidget(label,0,Qt.AlignHCenter)
+        self.discover_btn = self.button(welcome,self.t("discover","Discover topics"),
+            self.t("discover_tip","Look for recurring WD tags in this scope. No filter or votes are saved."),self.start_discovery)
+        welcome.setAlignment(self.discover_btn,Qt.AlignHCenter)
         welcome.addStretch()
         body.addWidget(self.welcome,1)
         self.hits = QListWidget()
@@ -486,6 +494,10 @@ class TopicDialog(QDialog):
         self.bar.setRange(0,max(1,total))
         self.bar.setValue(i-1)
         self.report.setText(self.t("report_count","Skipped {n} · animations {a}").format(n=failed,a=len(self.engine.samples)))
+        if self.callback == self.discovered:
+            self.status.setText(self.t("discover_progress","Exploring {i}/{n} · {k} distinct · {f} skipped").format(
+                i=i,n=total,k=count,f=failed))
+            return
         self.status.setText(self.t("scanning_i_n_c_candidates_f",'Scanning {i}/{n} · {c} candidates · {f} skipped').format(i=i,n=total,c=count,f=failed))
 
     def poll(self):
@@ -545,12 +557,15 @@ class TopicDialog(QDialog):
                     p=max(0, MIN_CLASS-report.positive), n=max(0, MIN_CLASS-report.negative))
             self.learning.setToolTip(tip + "\n" + self.learning_tip)
             self.learning.setText(label)
+        discovering = bool(self.job and self.callback == self.discovered)
+        self.discover_btn.setVisible(creating and not character and not self.job)
+        self.discover_btn.setEnabled(free and creating and not character and bool(self.paths or self.library.isChecked()))
         showing = bool(self.rows)
         self.welcome.setVisible(not showing)
         for w in (self.hits,self.image,self.zoom_label,self.zoom):
             w.setVisible(showing)
         if not showing:
-            scanning = self.job and self.callback==self.results
+            scanning = self.job and (self.callback==self.results or discovering)
             finished = hasattr(self,"seconds")
             title = (self.t("how_scan","Looking for matches…") if scanning else
                      self.t("how_done","No images left to review") if finished else
@@ -607,7 +622,7 @@ class TopicDialog(QDialog):
         self.safe.setVisible(not self.library.isChecked())
         self.scope.setVisible(not self.previous.isChecked())
         self.cut.setVisible(not self.previous.isChecked())
-        self.stop.setVisible(bool(self.job and self.callback==self.results))
+        self.stop.setVisible(bool(self.job and (self.callback==self.results or discovering)))
         self.report.setVisible(bool(self.engine.issues or self.engine.samples))
         for w in (self.position,self.forward,self.back):
             w.setVisible(len(self.rows)>PAGE)
@@ -625,7 +640,7 @@ class TopicDialog(QDialog):
         self.scope.setEnabled(free and not self.previous.isChecked())
         self.cut.setEnabled(free and not self.previous.isChecked())
         self.example.setEnabled(free and bool(self.seed) and not self.previous.isChecked())
-        self.stop.setEnabled(bool(self.job and self.callback == self.results))
+        self.stop.setEnabled(bool(self.job and (self.callback==self.results or discovering)))
         self.skip.setEnabled(free and self.hits.currentRow()>=0)
         for b in [self.yes,self.no,self.discard]:
             b.setEnabled(free and self.reviewed is not None and (b != self.discard or not (self.safe.isChecked() or self.library.isChecked())))
@@ -716,6 +731,53 @@ class TopicDialog(QDialog):
         self.options.clearEditText()
         if character:
             self.status.setText(self.t("character_hint","Choose a character or use a reference. Confirm examples from different artists to refine the profile."))
+
+    def start_discovery(self):
+        if self.job or self.exiting or self.discovery_dialog or self.topics.currentIndex()!=0 or self.kind.currentIndex():
+            return
+        self.discovery_cancelled = False
+        library,limit = self.library.isChecked(),self.scope.currentData()
+        service,paths = self.parent()._service,self.paths
+        self.clear_hits()
+        self.bar.setRange(0,0)
+        self.bar.show()
+        self.status.setText(self.t("discover_start","Preparing the selected sample…"))
+        def analyze(job):
+            stop = job.isInterruptionRequested
+            inputs = library_images(service,limit,stop) if library else sample_paths(paths,limit)
+            if inputs is None or stop():
+                return None
+            return discover(self.engine,inputs,stop,job.progress.emit)
+        self.run_task(analyze,self.discovered)
+
+    def discovered(self,report):
+        if report is None or self.discovery_cancelled:
+            self.status.setText(self.t("discover_cancel","Stopped. Cached work is kept and the draft is unchanged."))
+            return
+        summary = self.t("discover_summary","Unique {n} · Duplicates {d} · Blocked {b} · Skipped {f}").format(
+            n=report.unique,d=report.duplicates,b=report.blocked,f=report.failed)
+        if not report.themes:
+            self.status.setText(summary+" · "+self.t("discover_none","No recurring tags. Try a larger sample."))
+            return
+        self.status.setText(summary)
+        dialog = self.discovery_dialog = DiscoveryDialog(self,report,self.discovery_loader)
+        def closed(code):
+            self.discovery_dialog = None
+            if self.exiting or not code or not dialog.chosen:
+                return
+            tag = dialog.chosen
+            tags = [v.strip() for v in self.tags.text().split(",") if v.strip()]
+            if "except:"+tag in tags:
+                self.status.setText(self.t("discover_excluded","Remove the exclusion for {tag} before adding it.").format(tag=tag))
+                return
+            if tag not in tags:
+                tags.append(tag)
+                self.tags.setText(", ".join(tags))
+            if not self.name.text().strip() and self.topics.findText(tag)<0:
+                self.name.setText(tag)
+            self.status.setText(self.t("discover_draft","Review {tag} in the draft before saving.").format(tag=tag))
+        dialog.finished.connect(closed)
+        dialog.open()
 
     def describe_filter(self):
         description, ok = QInputDialog.getText(self, self.describe.text(),
@@ -1125,12 +1187,18 @@ class TopicDialog(QDialog):
 
     def cancel(self):
         if self.job:
+            if self.callback == self.discovered:
+                self.discovery_cancelled = True
             self.job.requestInterruption()
 
     def reject(self):
         if self.exiting:
             return
-        if self.job and self.callback != self.results:
+        if self.discovery_dialog:
+            self.discovery_dialog.reject()
+            QTimer.singleShot(40,self,self.reject)
+            return
+        if self.job and self.callback not in (self.results,self.discovered):
             self.job.requestInterruption()
             QTimer.singleShot(40,self,self.reject)
             return

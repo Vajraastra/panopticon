@@ -1272,6 +1272,16 @@ actions**, even if you saved a review first.
   Save examples only is on by default. Turning it off allows discard marks in
   the current set. Library searches only record feedback. Scores rank candidates
   for human review and are not probabilities.
+- **Discover topics.** Open a new Topic and choose a scope, then Discover topics.
+  No name, example, chat model or existing filter is required. It uses cached WD
+  features or analyzes missing files, with the first frame for animations.
+  A tag must score at least 35 on two distinct files. Character blocks apply.
+  Draft tags, exceptions and the minimum score of a regular search are not applied.
+  Results show counts and up to three examples. Tags present in at least 85% of
+  images appear last. The initial list shows 20 tags. Search checks all tags,
+  and Show all expands the list. Related tags are suggestions based on overlap among the
+  strongest 12 tags per image and the first 200 listed tags. Select one tag to
+  add to the draft. It remains unsaved and additional tags are alternatives.
 - **Teach filter.** After scanning, check this option even if the threshold
   hides every match. Review up to 12 distinct, unlabelled images per round,
   alternating just below and above the cutoff when available. Right-click to
@@ -1319,6 +1329,20 @@ actions**, even if you saved a review first.
   moves to discarded. Each mode remembers its own marks across sets. Right-click
   for a single image, a selection or an entire set. Check the count and destination
   before confirming. Undo batch restores the latest pending batch in this search.
+
+#### Checking a new topic
+
+Start with Discover topics on 50 images. Use a suggestion as a draft and
+review the tag before saving. Discovery counts recurring WD tags, not distinct
+semantic categories. A cached run still reads and hashes the files. It can
+finish much faster without repeating model inference. Stopping keeps completed
+cache entries. The next scan starts from the beginning.
+
+To measure misses, choose Evaluate on a fresh scan and label images before
+looking at the error summary. Keep unrelated sources for final validation.
+For a local regression check on Windows run
+`pwsh -NoProfile -File scripts/run_selftests.ps1 -Filter pickler`.
+The discovery test uses synthetic images and checks both interface languages.
 
 #### Save and resume
 

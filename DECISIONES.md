@@ -4,6 +4,18 @@ Movido desde `AGENTS.md` el 2026-11-24, **sin cambios de fondo**, para que AGENT
 y legible al arrancar cada sesión. Estas decisiones siguen siendo vinculantes: `AGENTS.md` conserva
 la regla dura y enlaza aquí el detalle, las fechas y los porqués.
 
+## Pickler y ayuda contextual (2026-12-24)
+
+- En animaciones, Pickler analiza solo el primer fotograma. Esto incluye temas,
+  personajes, descubrimiento y conjuntos por similitud. Una escena que aparece
+  más tarde puede pasar inadvertida. Las pruebas antiguas con varios fotogramas
+  no se reutilizan como puntuaciones del motor actual.
+- En Panopticon, cada función nueva o modificada se entrega con ayuda explicativa
+  en español e inglés y pruebas de los modos relevantes. La regla 5 de AGENTS.md
+  cubre también acciones de menú, diálogos, miniaturas y métricas.
+- El motor local de Panopticon es independiente de Rena. Los archivos GGUF pueden
+  leerse desde la misma carpeta. No iniciar, detener ni modificar Rena para usarlo.
+
 ## Excepciones a «nunca modificar el archivo original»
 
 Excepciones deliberadas, ninguna imitable sin pensarlo: **Metadata Hub**, que para
