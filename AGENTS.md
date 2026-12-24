@@ -116,6 +116,17 @@ Dataset). Sin ella la tarjeta cae en «Otros».
    de ayuda. Un tooltip que repite la etiqueta es ruido: el que sirve dice lo NO obvio (qué
    pasa después, dónde va la salida, qué lo distingue del botón de al lado, si es destructivo
    o si tarda). Comprobar con `scripts/tooltip_audit.py`, que mide sobre los widgets reales.
+   **En cada implementación de Panopticon**, incluir la ayuda al crear o cambiar la
+   función. También cubre menús contextuales (activar setToolTipsVisible), acciones,
+   miniaturas interactivas, diálogos y resultados que requieren interpretación.
+   Redactar en español e inglés para quien usa la herramienta por primera vez.
+   Explicar la consecuencia, cuándo se guarda o aplica y cómo corregirla si procede.
+   Para umbrales, métricas y conceptos técnicos, dar un ejemplo breve y explicar
+   qué significa un valor ausente. Adaptar la ayuda al modo activo y conservar
+   visibles las advertencias críticas. Evitar añadir controles solo para explicar.
+   Añadir o actualizar en la misma entrega pruebas de los estados afectados en
+   ambos idiomas, incluidos menús y diálogos que la auditoría general no abre.
+   Comprobar que la ayuda aporta información distinta de la etiqueta.
 6. **Ningún color hardcodeado.** Vía `theme_manager.get_color()`. Hay 10 temas y los claros
    delatan cualquier `color: white` suelto. El vocabulario, con su significado —usar el que
    toca, no el que se parece—:

@@ -1281,6 +1281,29 @@ actions**, even if you saved a review first.
   still apply. Saved votes are separate from measured accuracy. Old examples
   need current features to affect similarity. Revisit the source with a normal
   scan, then rescan or start teaching. No LLM is required for this workflow.
+- **Personalized filters.** Hover the example counts after scanning or finishing a
+  teaching round. With at least 12 distinct current WD vectors per class, a local
+  five-neighbour classifier is compared against the original scoring in four
+  stratified folds. Identical vectors count once and conflicts are excluded from
+  the comparison. Up to 128 examples per class are selected by content hash.
+  At the scan cutoff (35 for a zero cutoff), the blend must reach 70% balanced
+  accuracy, improve by at least five percentage points, and preserve sensitivity
+  and specificity. These are initial selection rules, not accuracy guarantees.
+  Related variants may still cross folds. Changing the display threshold alone
+  does not refit the model. Votes persist, fitted models are rebuilt in memory.
+- **Evaluate.** Start from a fresh scan (50 or 200 recommended). Scores are
+  hidden during review. The panel includes eligible files below the cutoff,
+  excluding duplicates by content and training examples for this filter.
+  Explicit exceptions, blocked characters, required topics, skipped files and
+  previously dismissed rows are outside the measured pool. Review with Present
+  or Absent. See results lists mistakes and allows corrections. Change the
+  minimum score in the summary to compare cutoffs on frozen predictions.
+  This does not save a threshold, refit the model or rerun inference. Precision is
+  TP/(TP+FP) and recall is TP/(TP+FN). A dash means an undefined ratio.
+  Partial reviews may be biased. Reopen Evaluate to resume with labels stored
+  separately by filter name and content hash. Use a new name for a different
+  concept. Training ignores these labels. Later teaching on the same digest
+  removes it from future evaluations. Use a fresh sample for final validation.
 - **Characters.** Open the results in Pickler to curate them. Select a saved
   topic to require both matches. Ignore in other searches hides the character
   elsewhere while keeping direct searches available. Confirm examples from

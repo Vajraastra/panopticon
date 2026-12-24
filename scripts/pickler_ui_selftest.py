@@ -54,6 +54,34 @@ class PicklerUI(unittest.TestCase):
         self.view.load_images([str(self.source)]); self.assertTrue(pump(lambda:self.view._worker is None))
         self.keys_ready()
 
+    def test_canvas_menu_help_both_languages(self):
+        import json
+        from types import SimpleNamespace
+        from modules.pickler.ui.view import PicklerView
+        for lang in ("es","en"):
+            strings = json.loads((Path(__file__).resolve().parents[1]/"locales"/f"{lang}.json").read_bytes())
+            view = PicklerView({"locale_manager": SimpleNamespace(tr=strings.get)})
+            try:
+                for mode, button in view._action_buttons.items():
+                    button.setChecked(True)
+                    menu = view._canvas_menu()
+                    self.assertTrue(menu.toolTipsVisible())
+                    actions = menu.actions()
+                    self.assertEqual(len(actions), 3)
+                    for action in actions:
+                        self.assertTrue(action.toolTip().strip())
+                        self.assertNotEqual(action.toolTip(),action.text())
+                    self.assertIn(button.toolTip(), actions[0].toolTip())
+                    self.assertIn(strings["pickler.action_tip"],actions[0].toolTip())
+                    self.assertEqual(actions[1].toolTip(),strings["pickler.action_skip_tip"])
+                    self.assertEqual(actions[2].toolTip(), strings["tool.pickler.topic.from_image_tip"])
+                    menu.deleteLater()
+                self.assertFalse(view._staged)
+            finally:
+                view.shutdown()
+                self.assertTrue(pump(view.shutdown_ready))
+                view.deleteLater()
+
     def cleanup(self):
         self.view.shutdown(); self.assertTrue(pump(self.view.shutdown_ready))
         self.view.close(); self.view.deleteLater(); app.processEvents()

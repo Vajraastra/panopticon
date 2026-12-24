@@ -429,9 +429,6 @@ class PicklerView(StandardToolLayout):
         lay = QHBoxLayout()
         root.addLayout(lay)
         self._btn_primary = QPushButton()
-        self._btn_primary.setToolTip(self.tr(
-            "pickler.action_tip",
-            "Marks the displayed image and advances. Apply decisions finalizes the image and caption."))
         self._btn_primary.clicked.connect(self._do_primary)
         self._btn_skip = QPushButton(self.tr("pickler.action_skip", "→  Skip"))
         self._btn_skip.setToolTip(self.tr(
@@ -648,6 +645,8 @@ class PicklerView(StandardToolLayout):
         else:
             color = self._color('accent_success', '#00ff66')
         self._btn_primary.setText(label)
+        self._btn_primary.setToolTip(self._action_buttons[self._primary_action].toolTip() + "\n" +
+            self.tr("pickler.action_tip", "Mark now. Apply or close Pickler to execute. Ctrl+Z undoes the pending mark."))
         self._canvas.mode_stripe.setStyleSheet(f"background-color: {color};")
         self._btn_primary.setStyleSheet(f"color: {color}; border-color: {color};")
 
@@ -891,19 +890,28 @@ class PicklerView(StandardToolLayout):
         if self._closing or self._worker is not None:return
         if not self._images:
             return
+        menu = self._canvas_menu()
+        menu.exec(pos)
+        menu.deleteLater()
+
+    def _canvas_menu(self):
         menu = QMenu(self)
+        menu.setToolTipsVisible(True)
         act = QAction(self._btn_primary.text(), menu)
+        act.setToolTip(self._btn_primary.toolTip())
         act.triggered.connect(self._do_primary)
         act.setEnabled(self._decision_ready)
-        skip = QAction(self.tr("pickler.action_skip", "→  Skip"), self)
+        skip = QAction(self.tr("pickler.action_skip", "→  Skip"), menu)
+        skip.setToolTip(self._btn_skip.toolTip())
         skip.triggered.connect(self._next)
         menu.addAction(act)
         menu.addAction(skip)
         topic = menu.addAction(self.tr("tool.pickler.topic.from_image", "Create topic from this image…"))
-        topic.setToolTip(self._btn_topics.toolTip())
+        topic.setToolTip(self.tr("tool.pickler.topic.from_image_tip",
+            "Open the filter editor with this image as a positive example. Uncheck it before scanning to leave it out."))
         topic.setEnabled(bool(self._reviewed_file and not is_archive(self._reviewed_file[0])))
         topic.triggered.connect(lambda: self.open_topics(True))
-        menu.exec(pos)
+        return menu
 
     # ── Refresco de UI ────────────────────────────────────────────────
     def _refresh_view(self) -> None:

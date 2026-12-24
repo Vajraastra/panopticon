@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from core.visual_search import character_weights
+from core import topic_classifier
 from core.paths import ProjectPaths
 from core.wd_input import wd_input
 
@@ -43,6 +44,7 @@ class TopicIndex:
         self.samples = {}
         self.stopping = lambda: False
         self.counts = {}
+        self.evaluations = {}
 
     def open(self):
         self.database.parent.mkdir(exist_ok=True)
@@ -54,6 +56,9 @@ class TopicIndex:
             CREATE TABLE IF NOT EXISTS character_filters(name TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS examples(
                 name TEXT, sha TEXT, vote INTEGER, PRIMARY KEY(name,sha));
+            CREATE TABLE IF NOT EXISTS evaluation_labels(
+                name TEXT, sha TEXT, label INTEGER NOT NULL CHECK(label IN (0,1)),
+                PRIMARY KEY(name,sha));
             CREATE TABLE IF NOT EXISTS sampling(
                 version TEXT, sha TEXT, frames TEXT, total INTEGER, PRIMARY KEY(version,sha));
             CREATE TABLE IF NOT EXISTS features(
@@ -106,7 +111,7 @@ class TopicIndex:
         columns = [offset + vocab.index(t) for t in tags if not t.startswith("except:")]
         updated = []
         with closing(self.open()) as db:
-            votes, pos, neg = self._examples(db, name, character)
+            votes, pos, predict = self._examples(db, name, character, columns, cutoff)
             self._counts(db, name)
             for _, path, digest, identity in pool:
                 if stop():
@@ -120,7 +125,7 @@ class TopicIndex:
                 if row is None:
                     raise ValueError("missing_features")
                 vector = np.frombuffer(row[0], "<f2").astype(np.float32)
-                score = self._score(vector, columns, pos, neg, character)
+                score = predict(vector)
                 updated.append((score, path, digest, identity))
         updated.sort(key=lambda row: -row[0])
         return updated, boundary_examples(updated, cutoff, skipped.union(votes))
@@ -200,7 +205,23 @@ class TopicIndex:
                                (self.general_version, sha, vector[:len(self.names)].tobytes()))
             return sha, identity, vector.astype(np.float32)
 
+    def evaluation(self, name, rows):
+        """Freeze predictions, excluding all hashes used for teaching this filter."""
+        with closing(self.open()) as db:
+            known = {r[0] for r in db.execute("SELECT sha FROM examples WHERE name=?", (name,))}
+            labels = dict(db.execute("SELECT sha,label FROM evaluation_labels WHERE name=?", (name,)))
+        unique = {}
+        for row in rows:
+            if row[2] not in known:
+                unique.setdefault(row[2], row)
+        return [unique[k] for k in sorted(unique)], {k:v for k,v in labels.items() if k in unique}
+
+    def record_evaluation(self, name, digest, label):
+        with closing(self.open()) as db, db:
+            db.execute("INSERT OR REPLACE INTO evaluation_labels VALUES(?,?,?)", (name,digest,label))
+
     def vote(self, name, sha, value):
+        self.evaluations.pop(name, None)
         with closing(self.open()) as db, db:
             if value is None:
                 db.execute("DELETE FROM examples WHERE name=? AND sha=?", (name, sha))
@@ -221,18 +242,42 @@ class TopicIndex:
         else:
             self.blocked.discard(name)
 
-    def _examples(self, db, name, character):
+    def _examples(self, db, name, character, columns, cutoff):
         version = self.general_version + (":character-v1" if character else "")
         votes = dict(db.execute("SELECT sha,vote FROM examples WHERE name=?", (name,)))
         sums = {}
+        # Exclude identical WD vectors from separate folds, including conflicting votes.
+        seen = {}
+        candidates = {}
+        sizes = [0, 0]
         for vote, blob in db.execute("""SELECT vote,vector FROM examples JOIN features USING(sha)
-                                       WHERE name=? AND version=?""", (name, version)):
+                                       WHERE name=? AND version=? ORDER BY examples.sha""", (name, version)):
             v = np.frombuffer(blob, "<f2").astype(np.float32)
-            if character:
-                v = v * self.weights
-            sums[vote] = sums.get(vote, 0) + unit(v)
+            key = hashlib.sha256(blob).digest()
+            if key not in seen:
+                seen[key] = vote
+                if sizes[vote] < topic_classifier.MAX_CLASS:
+                    candidates[key] = (vote,v)
+                    sizes[vote] += 1
+            elif seen[key] != vote and key in candidates:
+                del candidates[key]
+                sizes[seen[key]] -= 1
+            sums[vote] = sums.get(vote, 0) + unit(v * self.weights if character else v)
         pos, neg = (unit(sums[k]) if k in sums else None for k in (1, 0))
-        return votes, pos, neg
+        groups = ([], [])
+        for label, raw in candidates.values():
+            groups[label].append(raw)
+        def transform(v):
+            return unit(v * self.weights if character else v[:len(self.names)])
+        def baseline(v, positive, negative):
+            return self._score(v, columns, positive, negative, character)
+        model, report = topic_classifier.fit(groups, transform, baseline, cutoff)
+        self.evaluations[name] = report
+
+        def score(v):
+            value = baseline(v, pos, neg)
+            return model.score(transform(v), value) if model else value
+        return votes, pos, score
 
     def _score(self, vector, columns, pos, neg, character):
         if not character:
@@ -251,7 +296,7 @@ class TopicIndex:
         offset = len(self.names) if character else 0
         include = [offset + vocab.index(t) for t in tags if not t.startswith("except:")]
         exclude = [offset + vocab.index(t[7:]) for t in tags if t.startswith("except:")]
-        votes, pos, neg = self._examples(db, name, character)
+        votes, pos, predict = self._examples(db, name, character, include, cutoff)
 
         def matches(digest, vector):
             if exclude and np.max(vector[exclude]) >= 0.5:
@@ -262,7 +307,7 @@ class TopicIndex:
                 return False
             # Zero is a review setting. It must never block an entire library.
             threshold = cutoff or 35
-            return self._score(vector, include, pos, neg, character) * 100 >= threshold
+            return predict(vector) >= threshold / 100
         return matches
 
     def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False,
@@ -296,7 +341,7 @@ class TopicIndex:
                     self.profiles.add(name)
                 if seed:
                     db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,1)", (name, sha))
-            votes, pos, neg = self._examples(db, name, character)
+            votes, pos, predict = self._examples(db, name, character, columns, cutoff)
             self._counts(db, name)
             blocks = [] if previous else [self._condition(db, n, True) for n in self.blocked if n != name]
             required = (self._condition(db, required_topic, False)
@@ -334,11 +379,37 @@ class TopicIndex:
                     continue
                 if required and not required(digest, vector):
                     continue
-                score = 1.0 if digest in votes else self._score(vector, columns, pos, neg, character)
-                matched += int(score * 100 >= cutoff)
-                if collect_all or score * 100 >= cutoff:
+                score = 1.0 if digest in votes else predict(vector)
+                matched += int(score >= cutoff / 100)
+                if collect_all or score >= cutoff / 100:
                     results.append((score, path, digest, identity))
         return sorted(results, key=lambda r: -r[0]), skipped, len(votes)
+
+
+def evaluate(rows, labels, cutoff):
+    """Only human-labelled hashes enter denominators. Missing ratios stay undefined."""
+    tp = fp = tn = fn = 0
+    errors = []
+    for row in rows:
+        score, _, digest, _ = row
+        if digest not in labels:
+            continue
+        predicted = score >= cutoff / 100
+        actual = bool(labels[digest])
+        if predicted != actual:
+            errors.append(row)
+        if predicted:
+            if actual:
+                tp += 1
+            else:
+                fp += 1
+        elif actual:
+            fn += 1
+        else:
+            tn += 1
+    return dict(tp=tp,fp=fp,tn=tn,fn=fn,
+                precision=tp/(tp+fp) if tp+fp else None,
+                recall=tp/(tp+fn) if tp+fn else None), errors
 
 
 def boundary_examples(rows, cutoff, excluded, limit=12):
@@ -349,9 +420,9 @@ def boundary_examples(rows, cutoff, excluded, limit=12):
         if row[2] in seen:
             continue
         seen.add(row[2])
-        groups[int(row[0] * 100 >= cutoff)].append(row)
+        groups[int(row[0] >= cutoff / 100)].append(row)
     for side in groups:
-        side.sort(key=lambda row: abs(row[0] * 100 - cutoff), reverse=True)
+        side.sort(key=lambda row: abs(row[0] - cutoff / 100), reverse=True)
     batch = []
     while len(batch) < limit and any(groups):
         for side in groups:

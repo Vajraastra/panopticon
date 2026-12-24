@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushB
     QSlider, QInputDialog, QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
 
 from core.visual_search import basic_tags, library_images, suggest_tags
-from core.visual_topics import TopicIndex, reduced_frame
+from core.visual_topics import TopicIndex, reduced_frame, evaluate
+from core.topic_classifier import MIN_CLASS
 from core.image_preview import ImagePreview, _identity
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import native_done, start_worker
@@ -127,6 +128,8 @@ class TopicDialog(QDialog):
         self.page = 0
         self.pool = []
         self.deferred = set()
+        self.test_rows, self.test_labels = [], {}
+        self.finished_test = False
         self.generation = 0
         from core.image_preview import load_preview
         def thumb_loader(path,metadata,cancel):
@@ -189,7 +192,8 @@ class TopicDialog(QDialog):
         self.cut = QSpinBox()
         self.cut.setRange(0,100)
         self.cut.setPrefix(self.t("minimum_score",'Minimum score  '))
-        self.cut.setToolTip(self.t("lower_for_more_results_this_is",'Lower for more results. This is not a probability.'))
+        self.normal_cut_tip = self.t("lower_for_more_results_this_is","Lower the cutoff for more results. A score is not a probability.")
+        self.cut.setToolTip(self.normal_cut_tip)
         controls.addWidget(self.cut)
         self.example = QCheckBox(self.t("use_current_image_as_a_positive",'Use current image as a positive example'))
         self.example.setToolTip(self.t("saves_an_example_for_this_topic",'Saves an example for this topic when scanning'))
@@ -270,6 +274,8 @@ class TopicDialog(QDialog):
         self.build_review_menu(body)
         self.status = QLabel()
         self.status.setTextFormat(Qt.PlainText)
+        self.status.setToolTipDuration(20000)
+        self.learning_tip = self.t("classifier_tip", "Compare after 12 distinct examples per class. Add varied examples of both kinds.")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         actions = QHBoxLayout()
@@ -278,7 +284,12 @@ class TopicDialog(QDialog):
         self.teach.setToolTip(self.t("learn_tip","Review up to 12 unlabelled images near the cutoff, including misses. Files stay in place."))
         self.teach.toggled.connect(self.refresh_round)
         actions.addWidget(self.teach)
+        self.audit = QCheckBox(self.t("audit","Evaluate"))
+        self.audit.setToolTip(self.t("audit_tip","Blind review of eligible images. Labels are stored separately from training."))
+        self.audit.toggled.connect(self.toggle_audit)
+        actions.addWidget(self.audit)
         self.learning = QLabel()
+        self.learning.setToolTipDuration(20000)
         self.learning.setToolTip(self.t("counts_tip","Saved examples across all folders. These counts do not measure accuracy."))
         actions.addWidget(self.learning)
         self.save_filter = self.button(actions, self.t("save_only", "Save filter"),
@@ -296,6 +307,8 @@ class TopicDialog(QDialog):
         self.stop = self.button(actions,self.t("stop",'Stop'),self.t("stop_after_the_current_image_and",'Stop after the current image and keep cached work'),self.cancel)
         self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Scan locally. Only the first frame of each animation is analyzed.'),lambda: self.scan())
         primary(self.go)
+        self.summary_btn = self.button(actions,self.t("audit_finish","See results"),
+            self.t("audit_finish_tip","Summarize reviewed images. Reopen evaluation to resume."),self.finish_audit)
         self.fields = [self.library,self.kind,self.describe,self.exclude,self.new_filter,self.save_filter,self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
         self.topics.currentIndexChanged.connect(self.choose)
         for field in (self.name, self.tags):
@@ -355,6 +368,7 @@ class TopicDialog(QDialog):
         guide.addWidget(section(self.t("review_title", "Review with right-click")))
         guide.addWidget(hint(self.t("review_help", "Right-click a thumbnail or the preview. Wait for the preview before voting.")))
 
+        self.vote_guide = []
         def action(key, title, tip_key, tip, callback):
             label = self.t(key, title)
             help_text = self.t(tip_key, tip)
@@ -368,7 +382,10 @@ class TopicDialog(QDialog):
             heading.setFont(font)
             guide.addSpacing(4)
             guide.addWidget(heading)
-            guide.addWidget(hint(help_text))
+            detail = hint(help_text)
+            guide.addWidget(detail)
+            if key != "skip":
+                self.vote_guide.extend([heading,detail])
             return item
 
         self.yes = action("present_keep", "Add positive", "teach_a_positive_example_without_moving",
@@ -383,6 +400,7 @@ class TopicDialog(QDialog):
         self.discard_only = self.menu.addAction(self.t("discard_only","Mark discard without voting"))
         self.discard_only.setToolTip(self.t("discard_only_tip","Stage this file in Pickler without changing the character profile."))
         self.discard_only.triggered.connect(lambda: self.apply_choice(lambda: self.vote(None,True)))
+        self.original_choices = [(a.text(),a.toolTip()) for a in (self.yes,self.no)]
         guide.addStretch()
         scroll.setWidget(panel)
         body.addWidget(scroll)
@@ -392,7 +410,7 @@ class TopicDialog(QDialog):
         self.run_task(lambda _: self.engine.set_blocked(name,checked), lambda _: self.enable())
 
     def open_results(self):
-        if self.job or self.exiting or not self.rows or self.previous.isChecked() or self.teach.isChecked():
+        if self.job or self.exiting or not self.rows or self.previous.isChecked() or self.teach.isChecked() or self.audit.isChecked():
             return
         if self.parent()._staged:
             self.status.setText(self.t("pending_marks","Apply or undo pending marks in Pickler before replacing the set."))
@@ -496,13 +514,36 @@ class TopicDialog(QDialog):
         character = bool(self.kind.currentIndex())
         teaching = self.teach.isChecked()
         self.teach.setVisible(teaching or (bool(self.pool) and not self.previous.isChecked()))
-        self.teach.setEnabled(free)
+        auditing = self.audit.isChecked()
+        self.audit.setVisible(auditing or (bool(self.pool) and not teaching and not self.previous.isChecked()))
+        self.audit.setEnabled(free)
+        if not (auditing and self.finished_test):
+            self.status.setToolTip("")
+            self.cut.setToolTip(self.normal_cut_tip)
+        self.summary_btn.setVisible(auditing and not self.finished_test)
+        self.summary_btn.setEnabled(free and bool(self.test_labels))
+        self.teach.setEnabled(free and not auditing)
+        if auditing:
+            self.teach.hide()
         self.learning.setVisible(not creating)
         if free and not creating:
             pos, neg, missing = self.engine.counts.get(self.topics.currentText(), (0,0,0))
             label = self.t("counts","Examples: {pos} positive · {neg} negative").format(pos=pos,neg=neg)
             if missing:
                 label += self.t("pending_vectors"," · {n} need rescanning").format(n=missing)
+            tip = self.t("counts_tip","Counts do not measure accuracy.")
+            report = self.engine.evaluations.get(self.topics.currentText())
+            if report and report.state == "active":
+                label += self.t("personalized"," · Personalized")
+            if report and report.state != "collect":
+                tip += "\n" + self.t("validation","Cross-validation on {n} examples per class at {cut}. Balanced accuracy: base {base:.1%}, personalized {new:.1%}.").format(
+                    n=report.positive, cut=report.cutoff, base=report.baseline, new=report.learned)
+                if report.state == "baseline":
+                    tip += "\n" + self.t("base_kept","Base scoring retained.")
+            elif report:
+                tip += "\n" + self.t("training_need","For comparison, add {p} distinct positives and {n} distinct negatives.").format(
+                    p=max(0, MIN_CLASS-report.positive), n=max(0, MIN_CLASS-report.negative))
+            self.learning.setToolTip(tip + "\n" + self.learning_tip)
             self.learning.setText(label)
         showing = bool(self.rows)
         self.welcome.setVisible(not showing)
@@ -523,6 +564,10 @@ class TopicDialog(QDialog):
                     self.t("how_saved","Choose a saved filter and a search scope."))
             if teaching:
                 self.intro_help.setText(self.t("round_done","No more unlabelled images in this scan. Uncheck Teach filter to see matches."))
+            if auditing:
+                self.intro_title.setText(self.t("audit_done","Evaluation"))
+                self.intro_help.setText(self.t("audit_end","Change the cutoff to compare results or uncheck Evaluate to return.") if self.test_labels else
+                                        self.t("audit_empty","No independent labels. Try a larger scan or resume unlabelled images."))
             self.intro_help.setVisible(not scanning)
             self.intro_next.setText(self.t("how_next","Name the filter and describe it.") if creating else
                 self.t("why_score","Lower the minimum to see more images."))
@@ -585,7 +630,7 @@ class TopicDialog(QDialog):
         for b in [self.yes,self.no,self.discard]:
             b.setEnabled(free and self.reviewed is not None and (b != self.discard or not (self.safe.isChecked() or self.library.isChecked())))
 
-        if teaching:
+        if teaching or auditing:
             self.go.setVisible(False)
             self.safe.setVisible(False)
             self.curate.hide()
@@ -595,6 +640,13 @@ class TopicDialog(QDialog):
             self.mode_hint.setText(self.t("round_help","Vote yes or no, or skip. Each new batch uses your votes. Discards are disabled."))
         else:
             self.go.setVisible(True)
+        if auditing:
+            self.discard_only.setVisible(False)
+            self.mode_hint.setText(self.t("audit_help","Right-click to say whether the subject is present. This cannot train the filter or move files."))
+            if self.finished_test:
+                self.cut.setEnabled(free)
+                self.mode_hint.setText(self.t("audit_errors","Only mistakes are shown. Right-click to correct an evaluation label."))
+                self.skip.setEnabled(False)
         if locked:
             self.discard.setEnabled(False)
             self.mode_hint.setText(self.parent().tr("tool.pickler.sets.protected","Protected in Similar sets."))
@@ -705,6 +757,12 @@ class TopicDialog(QDialog):
             self.tags.setText((self.tags.text().strip(", ") + ", " + tag).lstrip(", "))
 
     def clear_hits(self):
+        self.audit.blockSignals(True)
+        self.audit.setChecked(False)
+        self.audit.blockSignals(False)
+        self.test_rows, self.test_labels = [], {}
+        self.finished_test = False
+        self.audit_choices(False)
         self.teach.blockSignals(True)
         self.teach.setChecked(False)
         self.teach.blockSignals(False)
@@ -724,7 +782,7 @@ class TopicDialog(QDialog):
         self.enable()
 
     def scan(self, save_only=False):
-        if self.teach.isChecked():
+        if self.teach.isChecked() or self.audit.isChecked():
             return
         name = self.name.text().strip()
         tags = list(dict.fromkeys(t.strip() for t in self.tags.text().split(",") if t.strip()))
@@ -808,6 +866,59 @@ class TopicDialog(QDialog):
         self.seconds = monotonic()-self.started
         self.refilter()
 
+    def audit_choices(self, on):
+        for w in self.vote_guide:
+            w.setVisible(not on)
+        for i, action in enumerate((self.yes,self.no)):
+            text, tip = self.original_choices[i]
+            if on:
+                text = self.t("positive","Present") if not i else self.t("negative","Absent")
+                tip = self.t("audit_label","Save this evaluation only. No training or file actions.")
+            action.setText(text)
+            action.setToolTip(tip)
+        self.discard.setVisible(not on)
+
+    def toggle_audit(self, on):
+        self.audit_choices(on)
+        self.finished_test = False
+        self.test_rows, self.test_labels = [], {}
+        if not on:
+            self.refilter()
+            return
+        self.safe.setChecked(True)
+        self.edit.setChecked(False)
+        self.rows = []
+        self.render_page()
+        self.status.setText(self.t("audit_loading","Preparing blind review…"))
+        name, pool = self.active, self.pool
+        def loaded(result):
+            self.test_rows,self.test_labels = result
+            self.rows = [r for r in self.test_rows if r[2] not in self.test_labels]
+            self.audit_status()
+        self.run_task(lambda _: self.engine.evaluation(name,pool),loaded)
+
+    def finish_audit(self):
+        if self.audit.isChecked() and not self.job:
+            self.finished_test = True
+            self.audit_status()
+
+    def audit_status(self, local=0):
+        if self.rows and not self.finished_test:
+            self.status.setText(self.t("audit_progress","Blind review · {done}/{total} labelled · {left} remaining").format(
+                done=len(self.test_labels),total=len(self.test_rows),left=len(self.rows)))
+        else:
+            self.finished_test = True
+            stats,self.rows = evaluate(self.test_rows,self.test_labels,self.cut.value())
+            self.status.setToolTip(self.t("metrics_tip",
+                "Precision: {tp} of {predicted} matches were correct. Recall: {tp} of {actual} actual cases were found. A dash means no denominator.").format(
+                    tp=stats["tp"], predicted=stats["tp"]+stats["fp"], actual=stats["tp"]+stats["fn"]))
+            self.cut.setToolTip(self.t("test_cut_tip","Try a different cutoff on the same scores. This does not save or train the filter."))
+            for key in ("precision","recall"):
+                stats[key] = "—" if stats[key] is None else f"{stats[key]:.1%}"
+            self.status.setText(self.t("audit_summary","Reviewed {done}/{total} · cutoff {cut} · TP {tp} · TN {tn} · FP {fp} · FN {fn} · precision {precision} · recall {recall}").format(
+                done=len(self.test_labels),total=len(self.test_rows),cut=self.cut.value(),**stats))
+        self.render_page(local)
+
     def refresh_round(self):
         if self.job or self.exiting or not hasattr(self,"seconds"):
             return
@@ -836,11 +947,15 @@ class TopicDialog(QDialog):
             n=len(self.rows), cut=self.cut.value()))
 
     def refilter(self):
-        if self.teach.isChecked():
+        if self.audit.isChecked() and self.finished_test and not self.job:
+            self.page = 0
+            self.audit_status()
+            return
+        if self.teach.isChecked() or self.audit.isChecked():
             return
         if not hasattr(self, "seconds"):
             return
-        self.rows = [r for r in self.pool if self.previous.isChecked() or r[0]*100 >= self.cut.value()]
+        self.rows = [r for r in self.pool if self.previous.isChecked() or r[0] >= self.cut.value() / 100]
         self.page = 0
         self.render_page()
         self.status.setText(self.t("summary","{name} · {n} candidates / {total} files · {failed} skipped · {seconds:.1f} s · adjust the score or rescan after feedback").format(
@@ -853,11 +968,31 @@ class TopicDialog(QDialog):
         self.page += delta
         self.render_page()
 
+    def review_tip(self, score, path):
+        if self.audit.isChecked():
+            if self.finished_test:
+                if score < self.cut.value()/100:
+                    help_text = self.t("miss_tip","You marked it present but the score fell below the cutoff. Right-click to correct your label.")
+                else:
+                    help_text = self.t("false_alarm_tip","You marked it absent but the score reached the cutoff. Right-click to correct your label.")
+            else:
+                help_text = self.t("audit_help","Right-click to evaluate without training or moving files.")
+        elif self.teach.isChecked():
+            help_text = self.t("learn_tile_tip","Right-click to teach the filter. Skipping saves no vote.")
+        elif self.previous.isChecked():
+            help_text = self.t("previous_tip","Right-click to correct the saved example.")
+        else:
+            help_text = self.hits.toolTip()
+        if Path(path) in self.engine.samples:
+            help_text += "\n" + self.frame_text()
+        return help_text + "\n" + str(path)
+
     def render_page(self, local=0):
         self.generation += 1
         self.thumb_queue.clear()
         self.ticket = self.reviewed = None
         self.image.clear()
+        self.image.setToolTip("")
         self.hits.blockSignals(True)
         self.hits.clear()
         pages = (len(self.rows)+PAGE-1)//PAGE
@@ -867,13 +1002,17 @@ class TopicDialog(QDialog):
         for i,(score,path,_,identity) in enumerate(self.rows[start:start+PAGE]):
             text = f"{score*100:.1f}"
             if self.teach.isChecked():
-                text = ("↓ " if score*100 < self.cut.value() else "↑ ") + text
+                text = ("↓ " if score < self.cut.value() / 100 else "↑ ") + text
             if self.previous.isChecked():
                 text = self.t("positive","Present") if score else self.t("negative","Absent")
+            if self.audit.isChecked():
+                text = self.t("blind","Unlabelled")
+                if self.finished_test:
+                    text = self.t("miss","False negative") if score < self.cut.value() / 100 else self.t("false_alarm","False positive")
             if path in self.engine.samples:
                 text += "  ▶"
             self.hits.addItem(text)
-            self.hits.item(i).setToolTip(str(path))
+            self.hits.item(i).setToolTip(self.review_tip(score,path))
             key = (path,identity)
             if key in self.icons:
                 self.hits.item(i).setIcon(self.icons[key])
@@ -924,8 +1063,7 @@ class TopicDialog(QDialog):
         if error or not value or value["image"].isNull() or value["identity"]!=self.rows[self.current_index()][3]:
             self.image.setText(self.t("unavailable_or_changed_rescan",'Unavailable or changed. Rescan.'))
             return
-        sample = self.engine.samples.get(Path(value["path"]))
-        self.image.setToolTip(self.frame_text() if sample else str(value["path"]))
+        self.image.setToolTip(self.review_tip(self.rows[self.current_index()][0],value["path"]))
         self.image.setPixmap(QPixmap.fromImage(value["image"]).scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
         self.reviewed = value
         self.enable()
@@ -937,6 +1075,18 @@ class TopicDialog(QDialog):
         _,path,sha,_ = self.rows[self.current_index()]
         value = self.reviewed
         if Path(value["path"]) != path or (discard and self.parent().variant_locked(path)):
+            return
+        if self.audit.isChecked():
+            if discard or v not in (0,1):
+                return
+            name = self.active
+            def labelled(_):
+                self.test_labels[sha] = v
+                if self.finished_test:
+                    self.audit_status()
+                else:
+                    self.advance()
+            self.run_task(lambda _: self.engine.record_evaluation(name,sha,v),labelled)
             return
         def saved(_):
             if discard:
@@ -954,6 +1104,11 @@ class TopicDialog(QDialog):
     def advance(self):
         i = self.hits.currentRow()
         if i<0:
+            return
+        if self.audit.isChecked():
+            if not self.finished_test:
+                self.rows.pop(self.current_index())
+                self.audit_status(i)
             return
         removed = self.rows.pop(self.current_index())
         if self.teach.isChecked():
