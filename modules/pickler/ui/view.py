@@ -298,6 +298,11 @@ class PicklerView(StandardToolLayout):
             "Choose a folder to review. Apply or undo pending decisions before switching sets."))
         self._btn_open.clicked.connect(self._browse)
         lay.addWidget(self._btn_open)
+        self._topic_dialog = None
+        self._btn_topics = QPushButton(self.tr("tool.pickler.topic.visual_topics", "Visual topics"))
+        self._btn_topics.setToolTip(self.tr("tool.pickler.topic.open_help", "Rank the loaded images using saved topics or examples."))
+        self._btn_topics.clicked.connect(self.open_topics)
+        lay.addWidget(self._btn_topics)
 
         self._recent_label = self._section_label(self.tr("pickler.recent", "Recent"))
         lay.addWidget(self._recent_label)
@@ -713,6 +718,39 @@ class PicklerView(StandardToolLayout):
                 self._event_bus.publish('library_changed', folder)
 
     # ── Menú contextual (acción primaria error-proof) ─────────────────
+    def open_topics(self, from_image=False):
+        if (self._closing or self._worker or self._apply_recovery or self._topic_dialog
+                or not self._images):
+            return
+        from .topics import TopicDialog
+        paths = tuple(path for path in self._images if not is_archive(path))
+        seed = self._reviewed_file
+        if seed and (is_archive(seed[0]) or not seed[1]):
+            seed = None
+        dialog = TopicDialog(self, paths, seed, _load_pickler_preview, from_image)
+        self._topic_dialog = dialog
+        self._dialogs.append(dialog)
+        try:
+            dialog.exec()
+        finally:
+            self._topic_dialog = None
+            self._dialogs.remove(dialog)
+            dialog.deleteLater()
+            self._refresh_view()
+            self._update_counters()
+
+    def stage_topic(self, path, value):
+        if self._closing or self._worker or path not in self._images or Path(value["path"]) != path:
+            return
+        index = self._images.index(path)
+        destination = (self._set_folder or path.parent) / "discarded"
+        self._staged.append(dict(path=path, destination=destination, action="discard",
+                                 index=index, reviewed_identity=value["identity"],
+                                 reviewed_caption=value["caption_identity"]))
+        self._pending_counts["discard"] += 1
+        self._images.pop(index)
+        self._index = max(0, min(self._index - int(index < self._index), len(self._images) - 1))
+
     def _show_context_menu(self, pos) -> None:
         if self._closing or self._worker is not None:return
         if not self._images:
@@ -725,6 +763,10 @@ class PicklerView(StandardToolLayout):
         skip.triggered.connect(self._next)
         menu.addAction(act)
         menu.addAction(skip)
+        topic = menu.addAction(self.tr("tool.pickler.topic.from_image", "Create topic from this image…"))
+        topic.setToolTip(self._btn_topics.toolTip())
+        topic.setEnabled(bool(self._reviewed_file and not is_archive(self._reviewed_file[0])))
+        topic.triggered.connect(lambda: self.open_topics(True))
         menu.exec(pos)
 
     # ── Refresco de UI ────────────────────────────────────────────────
@@ -929,6 +971,7 @@ class PicklerView(StandardToolLayout):
         for name in ('_btn_open','_recent_list','_btn_dest','_rb_move','_rb_copy','_rb_discard','_btn_recovery'):
             widget=getattr(self,name,None)
             if widget:widget.setEnabled(enabled)
+        self._btn_topics.setEnabled(enabled and bool(self._images) and self._apply_recovery is None)
         self._canvas.setEnabled(enabled)
         self._btn_primary.setEnabled(enabled and bool(self._images) and self._decision_ready)
         self._btn_skip.setEnabled(enabled and bool(self._images))
@@ -959,6 +1002,10 @@ class PicklerView(StandardToolLayout):
 
     def prepare_close(self, retry):
         """Apply pending marks and retry closing only after confirmation."""
+        if self._topic_dialog is not None:
+            self._topic_dialog.reject()
+            QTimer.singleShot(100, self, retry)
+            return False
         if not self._staged:
             return True
         if self._apply_recovery is not None:
@@ -1201,7 +1248,7 @@ class PicklerView(StandardToolLayout):
     # ── Interfaz estándar (pipeline — fase 2) ─────────────────────────
     def load_images(self, paths: list) -> None:
         if self._closing:return
-        if self._worker is not None:
+        if self._worker is not None or self._topic_dialog is not None:
             dialog=QMessageBox(QMessageBox.Warning,self.tr('tool.pickler.name','Pickler'),
                 self.tr('tool.pickler.selection_busy',
                     'The new image set was not loaded because Pickler is processing another operation. '

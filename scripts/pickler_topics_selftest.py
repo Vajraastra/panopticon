@@ -1,0 +1,150 @@
+"""Offline topic workflow with synthetic images, model and private database."""
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path.cwd()))
+import numpy as np
+from PIL import Image
+from PySide6.QtWidgets import QApplication
+from core.visual_topics import TopicIndex
+from core.image_preview import _identity
+from modules.pickler.module import PicklerModule
+from modules.pickler.ui.view import _load_pickler_preview
+from modules.pickler.ui.topics import TopicDialog, sample_paths
+
+
+def wait(test):
+    deadline = time.monotonic() + 8
+    while not test():
+        app.processEvents()
+        time.sleep(.005)
+        assert time.monotonic() < deadline, dialog.status.text()
+
+
+if __name__ == "__main__":
+    app = QApplication([])
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        engine = TopicIndex(root)
+        engine.folder.mkdir(parents=True)
+        (engine.folder / 'model.onnx').touch()
+        (engine.folder / 'selected_tags.csv').write_text("name,category\nred,0\nblue,0\n")
+        paths = [root / f"{i}.png" for i in range(4)]
+        for i, path in enumerate(paths):
+            Image.new("RGB", (40+i, 40), "red").save(path)
+        engine.infer = lambda raw: np.array([.9,.1], dtype="<f2")
+        module = PicklerModule()
+        module.on_load({})
+        view = module.get_view()
+        view._images = paths.copy()
+        dialog = TopicDialog(view,tuple(paths),(paths[0],_identity(paths[0]),None),
+                             _load_pickler_preview,True,engine)
+        dialog.show()
+        wait(lambda: dialog.ready)
+        dialog.name.setText("test")
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows) == 3
+        wait(lambda: not dialog.hits.item(0).icon().isNull())
+        assert not dialog.discard.isEnabled()
+        dialog.vote(1, True)
+        assert not view._staged
+        dialog.safe.setChecked(False)
+        dialog.no.click()
+        wait(lambda: dialog.yes.isEnabled())
+        dialog.yes.click()
+        wait(lambda: dialog.discard.isEnabled())
+        dialog.discard.click()
+        wait(lambda: not dialog.job)
+        assert len(view._staged)==1 and len(view._images)==3
+        assert all(path.exists() for path in paths)
+        view._undo()
+        assert view._images == paths
+        dialog.previous.setChecked(True)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==3
+        dialog.no.click()
+        wait(lambda: not dialog.job)
+        names = tuple(range(10000))
+        assert len(sample_paths(names,50)) == 50
+        assert set(sample_paths(names,50)) <= set(sample_paths(names,200))
+        assert sample_paths(names,0) == names
+        bigger = []
+        for i in range(65):
+            path = root / f"more-{i}.png"
+            Image.new("RGB", (100+i, 40), "blue").save(path)
+            bigger.append(path)
+        dialog.scope.insertItem(0,"50",50)
+        dialog.scope.setCurrentIndex(0)
+        dialog.paths = tuple(bigger)
+        view._images = bigger.copy()
+        dialog.topics.setCurrentIndex(0)
+        dialog.name.setText("blue")
+        dialog.tags.setText("red")
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==50 and dialog.hits.count()==12
+        dialog.forward.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert Path(dialog.reviewed["path"]) == dialog.rows[12][1]
+        dialog.cut.setValue(99)
+        assert not dialog.rows and not dialog.yes.isEnabled()
+        dialog.cut.setValue(0)
+        assert len(dialog.rows)==50 and dialog.page==0
+        dialog.scope.setCurrentIndex(1)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert len(dialog.rows)==65
+        for _ in range(5):
+            dialog.forward.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert dialog.hits.count()==5
+        chosen = dialog.rows[60][1]
+        dialog.discard.click()
+        wait(lambda: not dialog.job)
+        assert view._staged[0]["path"]==chosen
+        view._undo()
+        assert view._images==bigger
+        dialog.reject()
+        wait(lambda: not dialog.isVisible())
+        view.shutdown()
+        wait(view.shutdown_ready)
+        engine = TopicIndex(root)
+        assert "test" in [r[0] for r in engine.setup()[0]]
+        result = engine.scan(("test",[], "",0),paths,None,lambda:False,lambda *args:None)
+        assert result == ([],0,4), result
+        animation = root / "motion.gif"
+        frames = [Image.new("RGB",(64,32),c) for c in ("red","green","blue")]
+        frames[0].save(animation,save_all=True,append_images=frames[1:],duration=100)
+        large = root / "large.jpg"
+        Image.new("RGB",(9000,5000),"blue").save(large)
+        broken = root / "broken.png"
+        broken.write_bytes(b"invalid")
+        calls = []
+        def predict(batch):
+            assert batch.shape==(1,448,448,3)
+            calls.append(batch[0,224,224].copy())
+            return np.array([batch[0,224,224,2]/255,batch[0,224,224,0]/255],dtype="<f2")
+        engine.predict = predict
+        def analyze():
+            return engine.scan(("motion",["blue"],"",50),[animation,large,broken],None,
+                               lambda:False,lambda *args:None)
+        hits,errors,_ = analyze()
+        assert len(hits)==2 and errors==1 and engine.issues[0][0]==broken
+        assert len(calls)==4 and engine.samples[animation]==((0,1,2),3)
+        assert calls[0][2]>240 and calls[2][0]>240
+        from modules.pickler.ui.topics import sampled_preview
+        from threading import Event
+        strip=sampled_preview(str(animation),None,Event(),None,engine.samples)
+        assert strip["image"].height()==96
+        assert strip["image"].pixelColor(20,80).blue()>240
+        analyze()
+        assert len(calls)==4 and animation in engine.samples
+        print("OK: GIF, normalization, cache, report, sampled preview")
+        print("OK: topic, votes, staged discard, undo, cache and persistence")

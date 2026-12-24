@@ -1,0 +1,225 @@
+"""Local topic ranking. The index is independent of Native file identities."""
+import csv
+import io
+import hashlib
+import os
+import json
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from core.paths import ProjectPaths
+from core.wd_input import wd_input
+
+
+def frame_plan(image):
+    """Bound compositing cost, especially on large animated canvases."""
+    pixels = image.width * image.height
+    if pixels > 100_000_000 or max(image.size) > 32768:
+        raise ValueError(f"image_limit {image.width}x{image.height}")
+    if not getattr(image, "is_animated", False):
+        return (0,), 1
+    count = image.n_frames
+    span = min(count, 360, max(1, 180_000_000 // pixels))
+    return tuple(sorted({0, span // 2, span - 1})), count
+
+
+def reduced_frame(image, edge):
+    if image.width * image.height > 100_000_000 or max(image.size) > 32768:
+        raise ValueError(f"image_limit {image.width}x{image.height}")
+    if image.format == "JPEG" and max(image.size) > 2048:
+        image.draft("RGB", (edge, edge))
+    if max(image.size) > 2048:
+        if image.mode not in ("RGB","RGBA","L"):
+            scale = max(image.size)/(edge*2)
+            if scale > 1:
+                return image.resize(tuple(max(1, round(x/scale)) for x in image.size))
+        factor = max(1, max(image.size) // (edge * 2))
+        if factor > 1 and image.mode in ("RGB", "RGBA", "L"):
+            return image.reduce(factor)
+    return image
+
+
+class TopicIndex:
+    def __init__(self, root=None):
+        root = Path(root or ProjectPaths.root())
+        self.folder = root / "models/wd_tagger/eva02-large-v3"
+        self.database = root / "data/visual_topics.db"
+        self.session = None
+        self.issues = []
+        self.samples = {}
+        self.stopping = lambda: False
+
+    def open(self):
+        self.database.parent.mkdir(exist_ok=True)
+        db = sqlite3.connect(self.database)
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS topics(
+                name TEXT PRIMARY KEY, tags TEXT, note TEXT, cutoff INTEGER);
+            CREATE TABLE IF NOT EXISTS examples(
+                name TEXT, sha TEXT, vote INTEGER, PRIMARY KEY(name,sha));
+            CREATE TABLE IF NOT EXISTS sampling(
+                version TEXT, sha TEXT, frames TEXT, total INTEGER, PRIMARY KEY(version,sha));
+            CREATE TABLE IF NOT EXISTS features(
+                version TEXT, sha TEXT, vector BLOB, PRIMARY KEY(version,sha));
+        """)
+        return db
+
+    def setup(self):
+        model = self.folder / "model.onnx"
+        labels = (self.folder / "selected_tags.csv").read_bytes()
+        rows = list(csv.DictReader(io.StringIO(labels.decode("utf-8-sig"))))
+        self.indices = [i for i, row in enumerate(rows) if row["category"] == "0"]
+        self.names = [rows[i]["name"] for i in self.indices]
+        self.size = len(rows)
+        stat = model.stat()
+        self.version = f"wd-general-v1:{stat.st_size}:{stat.st_mtime_ns}:{hashlib.sha256(labels).hexdigest()}"
+        with closing(self.open()) as db:
+            return list(db.execute("SELECT * FROM topics ORDER BY name COLLATE NOCASE")), self.names
+
+    def infer(self, stream):
+        with Image.open(stream) as image:
+            plan, total = frame_plan(image)
+            self.sample = (plan,total)
+            vectors = []
+            for frame in plan:
+                if self.stopping():
+                    raise InterruptedError("cancelled")
+                image.seek(frame)
+                batch = wd_input(reduced_frame(image,448),448)
+                vectors.append(self.predict(batch))
+            return np.maximum.reduce(vectors)
+
+    def predict(self, batch):
+        if self.session is None:
+            import onnxruntime as ort
+            self.session = ort.InferenceSession(str(self.folder / "model.onnx"))
+        inp = self.session.get_inputs()[0]
+        preds = self.session.run(None, {inp.name: batch})[0][0]
+        if len(preds) != self.size or not np.isfinite(preds).all():
+            raise RuntimeError("wd_output_mismatch")
+        return preds[self.indices].astype("<f2")
+
+    def feature(self, db, path, *, identity_only=False):
+        def identity_of(st):
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+        with path.open("rb") as f:
+            identity = identity_of(os.fstat(f.fileno()))
+            if identity[2] > 256 * 1024**2:
+                raise ValueError(f"file_limit {identity[2]//1024**2} MiB")
+            sha256 = hashlib.sha256()
+            remaining = identity[2]
+            while remaining:
+                if self.stopping():
+                    raise InterruptedError("cancelled")
+                data = f.read(min(1024**2,remaining))
+                if not data:
+                    raise ValueError("changed")
+                sha256.update(data)
+                remaining -= len(data)
+            sha = sha256.hexdigest()
+            if identity_of(os.fstat(f.fileno())) != identity:
+                raise ValueError("changed")
+            sample = db.execute("SELECT frames,total FROM sampling WHERE version=? AND sha=?",
+                                (self.version,sha)).fetchone()
+            if sample:
+                self.samples[path] = (tuple(json.loads(sample[0])),sample[1])
+            if identity_only:
+                return sha, identity, None
+            row = db.execute("SELECT vector FROM features WHERE version=? AND sha=?",
+                             (self.version, sha)).fetchone()
+            if row:
+                vector = np.frombuffer(row[0], "<f2")
+            else:
+                f.seek(0)
+                self.sample = ((0,),1)
+                vector = self.infer(f)
+                if identity_of(path.stat()) != identity:
+                    raise ValueError("changed")
+                plan,total = self.sample
+                with db:
+                    if total>1:
+                        self.samples[path] = self.sample
+                        db.execute("INSERT OR REPLACE INTO sampling VALUES(?,?,?,?)",
+                                   (self.version,sha,json.dumps(plan),total))
+                    db.execute("INSERT OR IGNORE INTO features VALUES(?,?,?)",
+                               (self.version, sha, vector.tobytes()))
+            return sha, identity, vector.astype(np.float32)
+
+    def vote(self, name, sha, value):
+        with closing(self.open()) as db, db:
+            if value is None:
+                db.execute("DELETE FROM examples WHERE name=? AND sha=?", (name, sha))
+            else:
+                db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,?)", (name, sha, value))
+
+    def scan(self, config, paths, seed, stop, progress, previous=False, *, collect_all=False):
+        self.issues = []
+        self.samples = {}
+        self.stopping = stop
+        name, tags, note, cutoff = config
+        columns = [self.names.index(tag) for tag in tags]
+        results, skipped = [], 0
+        with closing(self.open()) as db:
+            if seed:
+                sha, identity, _ = self.feature(db, seed[0])
+                if identity != seed[1]:
+                    raise ValueError("source_changed")
+            with db:
+                db.execute("INSERT OR REPLACE INTO topics VALUES(?,?,?,?)",
+                           (name, json.dumps(tags), note, cutoff))
+                if seed:
+                    db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,1)", (name, sha))
+            votes = dict(db.execute("SELECT sha,vote FROM examples WHERE name=?", (name,)))
+            sums = {}
+            for vote, blob in db.execute("""SELECT vote,vector FROM examples JOIN features USING(sha)
+                                           WHERE name=? AND version=?""", (name, self.version)):
+                v = np.frombuffer(blob, "<f2").astype(np.float32)
+                sums[vote] = sums.get(vote, 0) + unit(v)
+            pos, neg = (unit(sums[k]) if k in sums else None for k in (1, 0))
+            if not previous and not columns and pos is None:
+                return "seed"
+            matched = 0
+            for i, path in enumerate(paths, 1):
+                if stop():
+                    return None
+                if i <= 50 or i % 10 == 0 or i == len(paths):
+                    progress(i, len(paths), len(results) if previous else matched, skipped)
+                try:
+                    digest, identity, vector = self.feature(db, path, identity_only=previous)
+                except (OSError, ValueError, Image.DecompressionBombError, SyntaxError, EOFError) as exc:
+                    if stop():
+                        return None
+                    self.issues.append((path, type(exc).__name__, str(exc)))
+                    skipped += 1
+                    continue
+                if previous:
+                    if digest in votes:
+                        results.append((votes[digest], path, digest, identity))
+                    continue
+                if digest in votes:
+                    continue
+                score = rank(vector, columns, pos, neg)
+                matched += int(score * 100 >= cutoff)
+                if collect_all or score * 100 >= cutoff:
+                    results.append((score, path, digest, identity))
+        return sorted(results, key=lambda r: -r[0]), skipped, len(votes)
+
+
+def unit(v):
+    return v / max(float(np.linalg.norm(v)), 1e-8)
+
+
+def rank(vector, columns, pos, neg):
+    """Ranking heuristic, not a probability. Only general WD labels are used."""
+    tag = float(max(vector[columns])) if columns else 0.
+    x = unit(vector)
+    positive = float(x @ pos) if pos is not None else 0.
+    negative = float(x @ neg) if neg is not None else 0.
+    if columns:
+        return float(np.clip(tag + .25 * (positive - negative), 0, 1))
+    return float(np.clip(positive - .6 * negative, 0, 1))
