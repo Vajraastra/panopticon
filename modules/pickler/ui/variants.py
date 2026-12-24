@@ -1,15 +1,15 @@
 """Review variants of one illustration and stage explicit, reversible decisions."""
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QIcon, QPixmap, QImage
+from PySide6.QtCore import Qt, QSize, QTimer, QRect
+from PySide6.QtGui import QIcon, QPixmap, QImage, QColor, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QListWidget, QListView, QComboBox, QCheckBox, QMenu, QSizePolicy, QProgressBar)
+    QButtonGroup, QSlider, QStyledItemDelegate, QStyle, QListWidget, QListView, QComboBox, QCheckBox, QMenu, QSizePolicy, QProgressBar)
 
 from core.components.ui_roles import danger, hint, primary
 from core.image_preview import ImagePreview, load_preview
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import start_worker, native_done
 from ..logic.variants import find_sets, read_variant, unchanged
-from .topics import Task, TopicTile, sampled_preview
+from .topics import Task, sampled_preview
 
 
 EN = {
@@ -18,12 +18,12 @@ EN = {
     "strict": "Minor changes only",
     "strict_tip": "Enable stricter comparison and scan again if different illustrations are grouped together.",
     "scan": "Find sets",
-    "scan_tip": "Analyze without moving files. After a rescan, earlier marks can be undone in Pickler.",
+    "scan_tip": "Regroup without losing marks. Undo earlier decisions in Pickler.",
     "stop": "Stop",
     "stop_tip": "Stop the search without adding marks.",
-    "help": "Click to preview and select. Click again to deselect. Right-click to choose one image, the selection or the whole set.",
+    "help": "Tick to mark. Click an image to enlarge it. Each mode keeps its marks across sets. Right-click for one image or a whole set.",
     "back": "Previous",
-    "back_tip": "Return to the previous set. Unconfirmed selections are cleared.",
+    "back_tip": "Return to the previous set without losing marks.",
     "next": "Next",
     "next_tip": "Leave this set unchanged and review the next one.",
     "picker_tip": "Jump to a set by its first image.",
@@ -31,7 +31,7 @@ EN = {
     "undo_tip": "Restore all files from the last decision in this scan.",
     "intro": "Find variations of a composition. Ungrouped files stay in Pickler. Only the first animation frame is compared.",
     "confirm": "Confirm marks",
-    "confirm_tip": "Stage only highlighted variants for discard in Pickler.",
+    "confirm_tip": "Confirm only the displayed action and files.",
     "cancel": "Cancel",
     "cancel_tip": "Return to the set without staging marks.",
     "done": "Back to Pickler",
@@ -45,27 +45,123 @@ EN = {
     "group": "Set {n} · {size} images · {name}",
     "empty": "No sets left to review. Review pending marks in Pickler.",
     "loading": "Checking set thumbnails…",
-    "review": "Marks are pending. Applying or closing Pickler moves files to discarded.",
+    "review": "Checkboxes keep your selections. Only confirmed decisions take effect on applying or closing Pickler.",
     "failed_preview": "Large preview unavailable.",
-    "one": "Mark only this image",
+    "one": "{mode} this image",
     "one_tip": "Prepare only the clicked image, ignoring other selections.",
-    "some": "Mark selected ({n})",
+    "some": "{mode} selection in this set ({n})",
     "some_tip": "Prepare only the selected variants.",
-    "whole": "Mark entire set ({n})",
-    "whole_tip": "Include every variant in this set, including those outside the viewport.",
+    "whole": "{mode} set · {n} available",
+    "whole_tip": "Respect protections and marks in other modes, including offscreen images.",
     "question": "Mark {n} of {total} for discard? Applying or closing Pickler will move them to discarded.",
-    "changed": "An image or caption changed. No files in this batch were marked. Scan again."
+    "changed": "An image or caption changed. No files in this batch were marked. Scan again.",
+    "protect": "Protect",
+    "move": "Move",
+    "discard": "Delete",
+    "protect_tip": "Protect immediately in this loaded set. Click the green checkbox again to unlock.",
+    "move_tip": "Move to Pickler's destination or to picked next to the source.",
+    "discard_tip": "Move to discarded when applying or closing Pickler. No permanent deletion.",
+    "size": "Thumbnails",
+    "size_tip": "Resize thumbnails without cropping.",
+    "preview": "Large preview",
+    "preview_tip": "Hide the side preview to expand the grid.",
+    "apply_mode": "{mode} marked ({n})",
+    "apply_mode_tip": "Prepare this mode's marks across all sets. Check the destination before confirming.",
+    "clear_mode": "Clear mode",
+    "clear_mode_tip": "Clear only this mode across all sets. Confirmed decisions stay pending.",
+    "clear_question": "Clear all {n} marks for “{mode}” across sets?",
+    "protected": "Protected image. Unlock it in Similar sets before moving or discarding it.",
+    "conflict": "Already marked for “{mode}”. Uncheck it there before changing modes.",
+    "nothing": "These images have other marks. Nothing was changed.",
+    "ready_marks": "{mode} · {n} images · Destination when applying or closing Pickler: {dest} Confirm?",
+    "destination": "{name} folder beside each source",
+    "protect_status": "Green marks protect this set until cleared or another set is loaded.",
+    "marked_hint": "{mode} · {name}"
 }
 
 
+MODES = ("protect", "move", "discard")
+ROLES = dict(zip(MODES, ("accent_success", "accent_warning", "accent_danger")))
+
+
+class VariantTile(QStyledItemDelegate):
+    def __init__(self, dialog):
+        super().__init__(dialog.hits)
+        self.dialog = dialog
+
+    def sizeHint(self, option, index):
+        return self.dialog.hits.gridSize()
+
+    def paint(self, painter, option, index):
+        d = self.dialog
+        palette = option.palette
+        color = d.parent()._color
+        rect = option.rect.adjusted(5,5,-5,-5)
+        mode = index.data(Qt.UserRole)
+        checked = d.hits.item(index.row()).checkState() == Qt.Checked
+        edge = d.mode_color(mode) if mode else QColor(color("border_strong",palette.mid().color().name()))
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(edge,4 if mode else 1))
+        painter.setBrush(QColor(color("bg_panel",palette.base().color().name())))
+        painter.drawRoundedRect(rect,8,8)
+        area = rect.adjusted(8,8,-8,-42)
+        icon = index.data(Qt.DecorationRole)
+        if icon:
+            icon.paint(painter,area,Qt.AlignCenter)
+        box = QRect(rect.left()+12,rect.bottom()-33,24,24)
+        painter.setPen(QPen(d.mode_color(mode or d.mode),2))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(box,4,4)
+        if checked:
+            painter.setPen(QPen(edge,3))
+            painter.drawLine(box.left()+5,box.top()+12,box.left()+10,box.top()+17)
+            painter.drawLine(box.left()+10,box.top()+17,box.left()+20,box.top()+6)
+        painter.setPen(QColor(color("text_primary",palette.text().color().name())))
+        label = d.t(mode) if mode else ""
+        if mode:
+            painter.setPen(edge)
+        painter.drawText(rect.adjusted(46,rect.height()-42,-10,-2),
+                         Qt.AlignVCenter | Qt.AlignLeft, str(index.row()+1)+"   "+label)
+        painter.restore()
+
+    def editorEvent(self, event, model, option, index):
+        return False
+
+
 class Tiles(QListWidget):
+    def __init__(self, dialog):
+        super().__init__()
+        self.dialog = dialog
+        self.pressed_box = None
+
     def mousePressEvent(self, event):
-        if event.button() != Qt.RightButton:
-            super().mousePressEvent(event)
+        self.pressed_box = None
+        if event.button() == Qt.RightButton:
+            return
+        item = self.itemAt(event.pos())
+        if item and event.button() == Qt.LeftButton:
+            r = self.visualItemRect(item)
+            if event.pos().y() >= r.bottom()-46:
+                self.pressed_box = item
+                return
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() != Qt.RightButton:
-            super().mouseReleaseEvent(event)
+        if event.button() == Qt.RightButton:
+            return
+        item,self.pressed_box = self.pressed_box,None
+        if item:
+            if item is self.itemAt(event.pos()) and event.pos().y() >= self.visualItemRect(item).bottom()-46:
+                self.dialog.toggle(self.row(item))
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self,event):
+        if event.key()==Qt.Key_Space and self.currentRow()>=0:
+            self.dialog.toggle(self.currentRow())
+            return
+        super().keyPressEvent(event)
 
 
 def thumbnails(group, stop):
@@ -73,7 +169,7 @@ def thumbnails(group, stop):
     for item in group:
         if stop():
             return None
-        picture = read_variant(item, 184)
+        picture = read_variant(item, 480)
         data = picture.tobytes()
         images.append(QImage(data, picture.width, picture.height, picture.width * 3,
                              QImage.Format_RGB888).copy())
@@ -91,7 +187,12 @@ class VariantDialog(QDialog):
         self.pending = ()
         self.ready = False
         self.setWindowTitle(self.t("title"))
-        self.resize(1170, 775)
+        self.marks = parent._variant_marks
+        self.mode = "protect"
+        self.clearing = False
+        self.preview_source = None
+        screen = self.screen().availableGeometry()
+        self.resize(min(1650,int(screen.width()*.94)), min(1050,int(screen.height()*.91)))
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         layout.addLayout(top)
@@ -107,6 +208,33 @@ class VariantDialog(QDialog):
         top.addWidget(self.summary, 1)
         self.stop = self.button(top, "stop", self.cancel)
         self.stop.hide()
+        tools = QHBoxLayout()
+        layout.addLayout(tools)
+        self.buttons = {}
+        self.modes = QButtonGroup(self)
+        for key in MODES:
+            button = self.button(tools,key,lambda checked=False,k=key: self.switch(k))
+            button.setCheckable(True)
+            self.modes.addButton(button)
+            self.buttons[key] = button
+            swatch = QPixmap(16,16)
+            swatch.fill(self.mode_color(key))
+            button.setIcon(QIcon(swatch))
+        self.buttons[self.mode].setChecked(True)
+        self.prepare = self.button(tools,"apply_mode",self.prepare_mode)
+        self.clear_mode = self.button(tools,"clear_mode",self.request_clear)
+        tools.addStretch()
+        tools.addWidget(QLabel(self.t("size")))
+        self.zoom = QSlider(Qt.Horizontal)
+        self.zoom.setRange(240,480)
+        self.zoom.setValue(max(260,min(340, int(self.width()*.71/3)-40)))
+        self.zoom.setToolTip(self.t("size_tip"))
+        self.zoom.setMaximumWidth(180)
+        tools.addWidget(self.zoom)
+        self.large = QCheckBox(self.t("preview"))
+        self.large.setChecked(True)
+        self.large.setToolTip(self.t("preview_tip"))
+        tools.addWidget(self.large)
         layout.addWidget(hint(self.t("help")))
         nav = QHBoxLayout()
         layout.addLayout(nav)
@@ -122,20 +250,22 @@ class VariantDialog(QDialog):
         self.undo = self.button(nav, "undo", self.restore)
         body = QHBoxLayout()
         layout.addLayout(body, 1)
-        self.hits = Tiles()
+        self.hits = Tiles(self)
         self.hits.setViewMode(QListView.IconMode)
         self.hits.setMovement(QListView.Static)
         self.hits.setResizeMode(QListView.Adjust)
-        self.hits.setSelectionMode(QListWidget.MultiSelection)
-        self.hits.setGridSize(QSize(188, 206))
+        self.hits.setSelectionMode(QListWidget.NoSelection)
+        self.hits.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.hits.setUniformItemSizes(True)
-        self.hits.setItemDelegate(TopicTile(self))
+        self.hits.setItemDelegate(VariantTile(self))
+        self.zoom.valueChanged.connect(self.resize_tiles)
+        self.resize_tiles(self.zoom.value())
         self.hits.setToolTip(self.t("help"))
         self.hits.setContextMenuPolicy(Qt.CustomContextMenu)
         self.hits.customContextMenuRequested.connect(self.context_menu)
         self.hits.currentRowChanged.connect(self.show_member)
-        self.hits.itemSelectionChanged.connect(self.update_controls)
-        body.addWidget(self.hits, 3)
+        self.large.toggled.connect(self.toggle_preview)
+        body.addWidget(self.hits, 5)
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignCenter)
         self.image.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -166,6 +296,71 @@ class VariantDialog(QDialog):
         layout.addWidget(button)
         return button
 
+    def resize_tiles(self,size):
+        self.hits.setGridSize(QSize(size+26,size+62))
+        self.hits.doItemsLayout()
+
+    def mode_color(self,mode):
+        palette = self.palette()
+        base = QColor(self.parent()._color(ROLES[mode],palette.highlight().color().name()))
+        # Preserve theme lightness while distinguishing green, yellow and red.
+        return QColor.fromHsl(dict(protect=137,move=49,discard=2)[mode],
+                              max(175,base.hslSaturation()),base.lightness())
+
+    def switch(self, mode):
+        if self.pending or self.job:
+            return
+        self.mode = mode
+        self.buttons[mode].setChecked(True)
+        self.status.setText(self.t("protect_status" if mode=="protect" else mode+"_tip"))
+        self.sync_tiles()
+
+    def sync_tiles(self):
+        for i in range(self.hits.count()):
+            self.sync_tile(i)
+        self.update_controls()
+
+    def sync_tile(self,i):
+        v = self.group()[i]
+        tile = self.hits.item(i)
+        mode = self.marks.get(v.path,(None,None))[0]
+        if self.pending and not self.clearing and v.path in self.pending_paths:
+            mode = self.mode
+        tile.setData(Qt.UserRole,mode)
+        tile.setCheckState(Qt.Checked if mode==self.mode else Qt.Unchecked)
+        tile.setToolTip(str(v.path) if not mode else self.t("marked_hint").format(mode=self.t(mode),name=v.path))
+
+    def toggle(self,i):
+        if not self.ready or self.job or self.pending:
+            return
+        v = self.group()[i]
+        previous = self.marks.get(v.path)
+        if previous and previous[0]!=self.mode:
+            self.status.setText(self.t("conflict").format(mode=self.t(previous[0])))
+            return
+        if previous:
+            del self.marks[v.path]
+        else:
+            self.marks[v.path] = (self.mode,v)
+        self.status.setText(self.t("protect_status" if self.mode=="protect" else self.mode+"_tip"))
+        self.sync_tile(i)
+        self.update_controls()
+
+    def marked(self):
+        return tuple(item for mode,item in self.marks.values() if mode==self.mode)
+
+    def prepare_mode(self):
+        if self.mode!="protect":
+            self.prepare_items(self.marked())
+
+    def request_clear(self):
+        if self.pending or self.job or not self.marked():
+            return
+        self.clearing = True
+        self.pending = self.marked()
+        self.status.setText(self.t("clear_question").format(mode=self.t(self.mode),n=len(self.pending)))
+        self.update_controls()
+
     def update_controls(self):
         idle = not self.job and not self.exiting and not self.pending
         i = self.picker.currentIndex()
@@ -176,7 +371,21 @@ class VariantDialog(QDialog):
         self.forward.setEnabled(idle and 0 <= i < len(self.groups)-1)
         self.undo.setEnabled(idle and bool(self.history))
         self.hits.setEnabled(idle and self.ready)
-        self.count.setText(self.t("selection").format(n=len(self.hits.selectedItems()), total=self.hits.count()))
+        counts = dict.fromkeys(MODES,0)
+        for mode,_ in self.marks.values():
+            counts[mode] += 1
+        for mode,button in self.buttons.items():
+            button.setText(f"{self.t(mode)} ({counts[mode]})")
+            button.setEnabled(idle)
+            border = self.mode_color(mode).name()
+            button.setStyleSheet(f"QPushButton:checked {{border: 3px solid {border};}}")
+        n = counts[self.mode]
+        self.clear_mode.setEnabled(idle and bool(n))
+        self.prepare.setVisible(self.mode!="protect")
+        self.prepare.setEnabled(idle and bool(n))
+        self.prepare.setText(self.t("apply_mode").format(mode=self.t(self.mode),n=n))
+        selected = sum(self.hits.item(i).checkState()==Qt.Checked for i in range(self.hits.count()))
+        self.count.setText(self.t("selection").format(n=selected,total=self.hits.count()))
         self.confirm.setVisible(bool(self.pending) and not self.job)
         self.cancel_mark.setVisible(bool(self.pending) and not self.job)
         self.return_button.setEnabled(not self.pending)
@@ -209,7 +418,7 @@ class VariantDialog(QDialog):
         self.stop.hide()
         self.bar.hide()
         if task.error:
-            self.pending = ()
+            self.clear_pending()
             self.status.setText(self.t("failed").format(error=task.error))
         else:
             self.callback(task.value)
@@ -260,6 +469,7 @@ class VariantDialog(QDialog):
     def load_group(self):
         self.ticket = None
         self.ready = False
+        self.preview_source = None
         self.hits.clear()
         self.image.clear()
         self.image.setToolTip("")
@@ -277,15 +487,29 @@ class VariantDialog(QDialog):
             tile = self.hits.item(i)
             tile.setIcon(QIcon(QPixmap.fromImage(image)))
             tile.setToolTip(str(item.path))
-        self.hits.clearSelection()
         self.ready = True
+        self.sync_tiles()
         self.status.setText(self.t("review"))
         self.show_member(0)
 
+    def toggle_preview(self, visible):
+        self.image.setVisible(visible)
+        if visible and self.ready:
+            self.show_member(max(0,self.hits.currentRow()))
+
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if self.preview_source is not None:
+            self.fit_preview()
+
+    def fit_preview(self):
+        self.image.setPixmap(self.preview_source.scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
+
     def show_member(self, i):
+        self.preview_source = None
         self.image.clear()
         self.ticket = None
-        if self.ready and i >= 0:
+        if self.ready and i >= 0 and self.large.isChecked():
             item = self.group()[i]
             self.image.setToolTip(str(item.path))
             self.ticket = self.preview.request(str(item.path))
@@ -296,8 +520,8 @@ class VariantDialog(QDialog):
         if error or not value or value["image"].isNull():
             self.image.setText(self.t("failed_preview"))
             return
-        self.image.setPixmap(QPixmap.fromImage(value["image"]).scaled(
-            self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        self.preview_source = QPixmap.fromImage(value["image"])
+        self.fit_preview()
 
     def context_menu(self,pos):
         tile = self.hits.itemAt(pos)
@@ -305,40 +529,65 @@ class VariantDialog(QDialog):
             return
         i = self.hits.row(tile)
         self.show_member(i)
-        selected = sorted(self.hits.row(t) for t in self.hits.selectedItems())
+        selected = [j for j,v in enumerate(self.group()) if self.marks.get(v.path,(None,))[0]==self.mode]
+        available = [j for j,v in enumerate(self.group()) if v.path not in self.marks or j in selected]
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
         def option(key, indices):
-            action = menu.addAction(self.t(key).format(n=len(indices)))
+            action = menu.addAction(self.t(key).format(mode=self.t(self.mode),n=len(indices)))
+            action.setEnabled(bool(indices) and all(j in available for j in indices))
             action.setToolTip(self.t(key+"_tip"))
             action.triggered.connect(lambda: self.request_marks(indices))
         option("one",[i])
         if selected and selected != [i]:
             option("some",selected)
         menu.addSeparator()
-        option("whole",list(range(len(self.group()))))
+        option("whole",available)
         menu.aboutToHide.connect(menu.deleteLater)
         menu.popup(self.hits.viewport().mapToGlobal(pos))
 
     def request_marks(self, indices):
         if self.job or self.pending or not self.ready or self.exiting:
             return
-        self.pending = tuple(self.group()[i] for i in indices)
-        self.hits.blockSignals(True)
-        self.hits.clearSelection()
-        for i in indices:
-            self.hits.item(i).setSelected(True)
-        self.hits.blockSignals(False)
-        self.status.setText(self.t("question").format(n=len(indices),total=len(self.group())))
-        self.update_controls()
+        items = [self.group()[i] for i in indices]
+        items = [v for v in items if self.marks.get(v.path,(self.mode,))[0]==self.mode]
+        if not items:
+            self.status.setText(self.t("nothing"))
+            return
+        if self.mode=="protect":
+            for item in items:
+                self.marks[item.path] = (self.mode,item)
+            self.status.setText(self.t("protect_status"))
+            self.sync_tiles()
+            return
+        self.prepare_items(items)
+
+    def prepare_items(self,items):
+        if self.job or self.pending or not items or self.mode=="protect":
+            return
+        self.pending = tuple(items)
+        self.pending_paths = {v.path for v in items}
+        parent = self.parent()
+        folder = "picked" if self.mode=="move" else "discarded"
+        dest = parent._custom_dest if self.mode=="move" else None
+        if not dest:
+            dest = parent._set_folder / folder if parent._set_folder else self.t("destination").format(name=folder)
+        self.status.setText(self.t("ready_marks").format(mode=self.t(self.mode),n=len(items),dest=dest))
+        self.sync_tiles()
 
     def clear_pending(self):
+        self.clearing = False
         self.pending = ()
         self.status.setText(self.t("review"))
-        self.update_controls()
+        self.sync_tiles()
 
     def commit_marks(self):
         pending = self.pending
+        if self.clearing:
+            for item in pending:
+                self.marks.pop(item.path,None)
+            self.clear_pending()
+            return
         if pending:
             self.run(lambda job: all(not job.isInterruptionRequested() and unchanged(item)
                                      for item in pending), self.stage)
@@ -353,24 +602,26 @@ class VariantDialog(QDialog):
             self.status.setText(self.t("changed"))
             return
         index = self.picker.currentIndex()
-        group = self.group()
         start = len(parent._staged)
+        saved = {p:self.marks[p] for p in paths if p in self.marks}
         for item in items:
             parent.stage_topic(item.path,dict(path=item.path,identity=item.identity,
-                                              caption_identity=item.caption))
-        self.history.append((index,group,tuple(parent._staged[start:])))
+                                              caption_identity=item.caption),self.mode)
+        affected = [(i,g) for i,g in enumerate(self.groups) if any(v.path in paths for v in g)]
+        self.history.append((index,affected,tuple(parent._staged[start:]),saved))
         self.paths = [p for p in self.paths if p not in paths]
-        remaining = [v for v in group if v.path not in paths]
-        if remaining:
-            self.groups[index] = remaining
-        else:
-            self.groups.pop(index)
+        for i,g in reversed(affected):
+            remaining = [v for v in g if v.path not in paths]
+            if remaining:
+                self.groups[i] = remaining
+            else:
+                self.groups.pop(i)
         self.rebuild(index)
 
     def restore(self):
         if not self.history or self.job or self.pending:
             return
-        index, group, batch = self.history[-1]
+        index, groups, batch, saved = self.history[-1]
         parent = self.parent()
         if tuple(parent._staged[-len(batch):]) != batch:
             self.history.clear()
@@ -379,14 +630,15 @@ class VariantDialog(QDialog):
         self.history.pop()
         for _ in batch:
             decision = parent._staged.pop()
-            parent._pending_counts["discard"] -= 1
+            parent._pending_counts[decision["action"]] -= 1
             parent._restore_mark(decision)
             self.paths.append(decision["path"])
-        original = {item.path for item in group}
-        if index < len(self.groups) and self.groups[index][0].path in original:
-            self.groups[index] = group
-        else:
-            self.groups.insert(index,group)
+        for i,group in groups:
+            if i<len(self.groups) and self.groups[i][0] in group:
+                self.groups[i] = group
+            else:
+                self.groups.insert(i,group)
+        self.marks.update(saved)
         self.rebuild(index)
 
     def reject(self):

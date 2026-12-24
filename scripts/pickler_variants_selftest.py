@@ -60,8 +60,68 @@ if __name__=="__main__":
         dialog.scan.click()
         wait()
         assert dialog.ready and len(dialog.groups)==2 and dialog.hits.count()==3
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import Qt, QPoint
+        def tick(i):
+            tile=dialog.hits.item(i)
+            dialog.hits.scrollToItem(tile)
+            app.processEvents()
+            r=dialog.hits.visualItemRect(tile)
+            QTest.mouseClick(dialog.hits.viewport(),Qt.LeftButton,pos=QPoint(r.left()+26,r.bottom()-25))
+        ticket=dialog.ticket
+        tick(1)
+        assert dialog.ticket==ticket and view.variant_locked(paths[1])
+        view.stage_topic(paths[1],dict(path=paths[1]))
+        assert not view._staged
+        dialog.large.setChecked(False)
+        dialog.zoom.setValue(410)
+        assert dialog.hits.gridSize().width()==436 and dialog.image.isHidden()
+        dialog.large.setChecked(True)
+        dialog.zoom.setValue(300)
+        dialog.buttons["move"].click()
+        assert dialog.hits.item(1).checkState()==Qt.Unchecked
+        tick(0)
+        dialog.buttons["discard"].click()
+        tick(2)
+        dialog.request_marks([0,1,2])
+        assert [v.path for v in dialog.pending]==[paths[2]]
+        dialog.cancel_mark.click()
+        dialog.forward.click()
+        wait()
+        tick(1)
+        dialog.back.click()
+        wait()
+        assert dialog.hits.item(2).checkState()==Qt.Checked and len(dialog.marked())==2
+        dialog.buttons["move"].click()
+        assert dialog.hits.item(0).checkState()==Qt.Checked and dialog.hits.item(2).checkState()==Qt.Unchecked
+        dialog.prepare.click()
+        dialog.confirm.click()
+        wait()
+        assert view._pending_counts["move"]==1 and view._staged[-1]["destination"]==root/"picked"
+        dialog.undo.click()
+        wait()
+        assert view._images==paths and view._pending_counts["move"]==0
+        tick(0)
+        dialog.buttons["discard"].click()
+        dialog.prepare.click()
+        dialog.confirm.click()
+        wait()
+        assert view._images==[paths[i] for i in (0,1,3,5)] and view.variant_locked(paths[1])
+        dialog.undo.click()
+        wait()
+        assert view._images==paths and len(dialog.marked())==2
+        dialog.clear_mode.click()
+        dialog.confirm.click()
+        assert not dialog.marked() and view.variant_locked(paths[1])
+        dialog.buttons["protect"].click()
+        assert dialog.hits.item(1).checkState()==Qt.Checked
+        tick(1)
+        assert not view.variant_locked(paths[1])
+        dialog.buttons["discard"].click()
         for i in (0,2):
-            dialog.hits.item(i).setSelected(True)
+            tick(i)
+        dialog.hits.scrollToItem(dialog.hits.item(0))
+        app.processEvents()
         dialog.context_menu(dialog.hits.visualItemRect(dialog.hits.item(0)).center())
         menu=next(m for m in dialog.findChildren(QMenu) if m.isVisible())
         menu.actions()[1].trigger()

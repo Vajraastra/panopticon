@@ -6,7 +6,7 @@ from time import monotonic
 from PySide6.QtCore import Qt, QThread, QTimer, Signal, QSize
 from PySide6.QtGui import QPixmap, QIcon, QColor, QPen, QPainter
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QInputDialog, QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
+    QSlider, QInputDialog, QMenu, QStyledItemDelegate, QStyle, QScrollArea, QWidget, QComboBox, QLineEdit, QSpinBox, QListWidget, QCheckBox, QSizePolicy, QListView, QProgressBar)
 
 from core.visual_search import basic_tags, library_images, suggest_tags
 from core.visual_topics import TopicIndex, reduced_frame
@@ -134,7 +134,8 @@ class TopicDialog(QDialog):
         self.preview = ImagePreview(lambda _: MetadataBundle(), self, loader=preview_loader)
         self.preview.result.connect(self.show_image)
         self.setWindowTitle(self.t("visual_topics",'Visual topics'))
-        self.resize(1260, 800)
+        screen = self.screen().availableGeometry()
+        self.resize(min(1650,int(screen.width()*.94)), min(1050,int(screen.height()*.91)))
         self.page = 0
         self.pool = []
         self.generation = 0
@@ -241,8 +242,9 @@ class TopicDialog(QDialog):
         self.hits.setViewMode(QListView.IconMode)
         self.hits.setMovement(QListView.Static)
         self.hits.setResizeMode(QListView.Adjust)
-        self.hits.setIconSize(QSize(130, 116))
-        self.hits.setGridSize(QSize(146, 154))
+        self.hits.setIconSize(QSize(440,440))
+        self.hits.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.hits.setGridSize(QSize(266,290))
         self.hits.setItemDelegate(TopicTile(self))
         self.hits.setUniformItemSizes(True)
         self.hits.setSpacing(3)
@@ -260,6 +262,14 @@ class TopicDialog(QDialog):
         layout.addLayout(actions)
         self.save_filter = self.button(actions, self.t("save_only", "Save filter"),
             self.t("save_tip", "Save the filter without scanning the set"), lambda: self.scan(True))
+        actions.addWidget(QLabel(parent.tr("tool.pickler.sets.size","Thumbnails")))
+        self.zoom = QSlider(Qt.Horizontal)
+        self.zoom.setRange(140,440)
+        self.zoom.setValue(240)
+        self.zoom.setToolTip(parent.tr("tool.pickler.sets.size_tip","Resize thumbnails without cropping."))
+        self.zoom.setMaximumWidth(220)
+        self.zoom.valueChanged.connect(self.resize_tiles)
+        actions.addWidget(self.zoom)
         actions.addStretch()
         self.stop = self.button(actions,self.t("stop",'Stop'),self.t("stop_after_the_current_image_and",'Stop after the current image and keep cached work'),self.cancel)
         self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Save settings and scan images and animations locally.'),lambda: self.scan())
@@ -274,6 +284,12 @@ class TopicDialog(QDialog):
             self.library.setChecked(True)
         self.from_image = from_image
         self.run_task(lambda _: self.engine.setup(),self.loaded)
+
+    def resize_tiles(self, size):
+        self.hits.setGridSize(QSize(size+26,size+50))
+        self.hits.doItemsLayout()
+        if self.hits.currentItem():
+            self.hits.scrollToItem(self.hits.currentItem())
 
     def build_review_menu(self, body):
         self.menu = QMenu(self)
@@ -456,8 +472,9 @@ class TopicDialog(QDialog):
         character = bool(self.kind.currentIndex())
         for widget in (self.character_title, self.block, self.condition, self.curate, self.character_help):
             widget.setVisible(character)
+        locked = bool(self.reviewed and self.parent().variant_locked(Path(self.reviewed["path"])))
         self.discard_only.setVisible(character)
-        self.discard_only.setEnabled(character and free and self.reviewed is not None
+        self.discard_only.setEnabled(not locked and character and free and self.reviewed is not None
                                      and not self.safe.isChecked() and not self.library.isChecked())
         self.block.setEnabled(free and not creating)
         self.block.setChecked(not creating and self.topics.currentText() in self.engine.blocked)
@@ -489,6 +506,10 @@ class TopicDialog(QDialog):
         self.skip.setEnabled(free and self.hits.currentRow()>=0)
         for b in [self.yes,self.no,self.discard]:
             b.setEnabled(free and self.reviewed is not None and (b != self.discard or not (self.safe.isChecked() or self.library.isChecked())))
+
+        if locked:
+            self.discard.setEnabled(False)
+            self.mode_hint.setText(self.parent().tr("tool.pickler.sets.protected","Protected in Similar sets."))
 
     def loaded(self,data):
         configs,self.general_names = data
@@ -787,7 +808,7 @@ class TopicDialog(QDialog):
             return
         _,path,sha,_ = self.rows[self.current_index()]
         value = self.reviewed
-        if Path(value["path"]) != path:
+        if Path(value["path"]) != path or (discard and self.parent().variant_locked(path)):
             return
         def saved(_):
             if discard:

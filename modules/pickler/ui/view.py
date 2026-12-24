@@ -214,6 +214,7 @@ class PicklerView(StandardToolLayout):
         self._kept = 0
         self._discarded = 0
         self._undo_stack: list[dict] = []
+        self._variant_marks = {}
         self._staged: list[dict] = []
         self._pending_counts = dict(move=0, copy=0, discard=0)
         self._reviewed_file = None
@@ -649,6 +650,9 @@ class PicklerView(StandardToolLayout):
         path, identity, caption = self._reviewed_file
         if path != self._images[self._index] or identity is None:
             return
+        if self.variant_locked(path):
+            return
+        self._variant_marks.pop(path,None)
         destination = self._discard_dest() if action == 'discard' else self._keep_dest()
         self._staged.append(dict(path=path, destination=destination, action=action, index=self._index,
                                  reviewed_identity=identity, reviewed_caption=caption))
@@ -692,6 +696,10 @@ class PicklerView(StandardToolLayout):
         remaining = 0.3 - (monotonic() - self._visible_since)
         if remaining > 0:
             self._decision_timer.start(max(1, int(remaining * 1000) + 1))
+            return
+        if self._reviewed_file and self.variant_locked(self._reviewed_file[0]):
+            self._lbl_keyboard_state.setText(self.tr("tool.pickler.sets.protected","Protected in Similar sets."))
+            self._set_busy(False)
             return
         self._decision_ready = True
         self._lbl_keyboard_state.setText(self.tr('tool.pickler.keys_ready', 'D ready to mark for discard.'))
@@ -764,15 +772,22 @@ class PicklerView(StandardToolLayout):
         if handoff:
             self.load_images(list(handoff))
 
-    def stage_topic(self, path, value):
+    def variant_locked(self,path):
+        return self._variant_marks.get(path,(None,))[0]=="protect"
+
+    def stage_topic(self, path, value, action="discard"):
+        if self.variant_locked(path) or action not in ("move","discard"):
+            return
         if self._closing or self._worker or path not in self._images or Path(value["path"]) != path:
             return
         index = self._images.index(path)
-        destination = (self._set_folder or path.parent) / "discarded"
-        self._staged.append(dict(path=path, destination=destination, action="discard",
+        self._variant_marks.pop(path,None)
+        base = self._set_folder or path.parent
+        destination = (self._custom_dest or base/"picked") if action=="move" else base/"discarded"
+        self._staged.append(dict(path=path, destination=destination, action=action,
                                  index=index, reviewed_identity=value["identity"],
                                  reviewed_caption=value["caption_identity"]))
-        self._pending_counts["discard"] += 1
+        self._pending_counts[action] += 1
         self._images.pop(index)
         self._index = max(0, min(self._index - int(index < self._index), len(self._images) - 1))
 
@@ -996,7 +1011,7 @@ class PicklerView(StandardToolLayout):
         for name in ('_btn_open','_recent_list','_btn_dest','_rb_move','_rb_copy','_rb_discard','_btn_recovery'):
             widget=getattr(self,name,None)
             if widget:widget.setEnabled(enabled)
-        self._btn_sets.setEnabled(enabled and len(self._images) > 1 and self._apply_recovery is None)
+        self._btn_sets.setEnabled(enabled and (len(self._images) > 1 or bool(self._variant_marks)) and self._apply_recovery is None)
         self._btn_topics.setEnabled(enabled and (bool(self._images) or self._service is not None) and self._apply_recovery is None)
         self._canvas.setEnabled(enabled)
         self._btn_primary.setEnabled(enabled and bool(self._images) and self._decision_ready)
@@ -1193,6 +1208,7 @@ class PicklerView(StandardToolLayout):
             return
         if kind in ('scan','images'):
             self.flush_library_changes()
+            self._variant_marks.clear()
             self._images=result['images']; self._set_folder=result['folder']; self._custom_dest=None
             self._set_total_bytes=result.get('total_bytes')
             self._index=0; self._undo_stack.clear(); self._kept=0; self._discarded=0; self._update_dest_label()
