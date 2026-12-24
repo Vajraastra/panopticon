@@ -13,6 +13,7 @@ from PIL import Image
 
 from core.visual_search import character_weights
 from core import topic_classifier
+from core.ai.onnx_process import OnnxProcess
 from core.paths import ProjectPaths
 from core.wd_input import wd_input
 
@@ -141,14 +142,17 @@ class TopicIndex:
 
     def predict(self, batch):
         if self.session is None:
-            import onnxruntime as ort
-            self.session = ort.InferenceSession(str(self.folder / "model.onnx"))
-        inp = self.session.get_inputs()[0]
-        preds = self.session.run(None, {inp.name: batch})[0][0]
+            self.session = OnnxProcess(self.folder / "model.onnx")
+        preds = self.session.run(batch)
         if len(preds) != self.size or not np.isfinite(preds).all():
             raise RuntimeError("wd_output_mismatch")
         indices = self.indices + self.character_indices if self.character else self.indices
         return preds[indices].astype("<f2")
+
+    def close(self):
+        """Release the model process. The next inference starts it again."""
+        if self.session is not None:
+            self.session.close()
 
     def feature(self, db, path, *, identity_only=False):
         def identity_of(st):

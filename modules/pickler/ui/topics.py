@@ -1212,6 +1212,7 @@ class TopicDialog(QDialog):
         if self.job or not self.preview.shutdown_ready() or not self.thumbs.shutdown_ready():
             QTimer.singleShot(30,self,self.finish_close)
         else:
+            self.engine.close()
             super().reject()
 
     def closeEvent(self,event):
