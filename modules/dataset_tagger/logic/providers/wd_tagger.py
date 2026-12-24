@@ -13,14 +13,16 @@ Preprocesado fiel a la referencia oficial del Space de SmilingWolf:
 - float32 en rango 0-255 (SIN normalizar), RGB -> BGR, layout NHWC [1,H,W,3].
 
 Reglas del framework respetadas:
-- La carga del ONNX (pesada) es LAZY y ocurre dentro de caption(), que corre en
-  el QThread del worker — nunca en el hilo GUI (Regla de Oro #4).
+- La carga del ONNX (pesada) es LAZY, dentro de caption(), y vive en un proceso
+  aparte: ONNX Runtime retiene el GIL al cargar y congelaba la ventana aunque
+  ocurriera en el QThread del worker. close() lo termina y libera su memoria.
 - Sin dependencias nuevas: onnxruntime, numpy y Pillow ya están en el stack; el
   CSV se lee con el módulo `csv` de la stdlib (no se usa pandas).
 """
 import csv
 import logging
 
+from core.ai.onnx_process import OnnxProcess
 from core.wd_input import wd_input
 from PIL import Image
 
@@ -32,8 +34,6 @@ log = logging.getLogger(__name__)
 CAT_GENERAL = 0
 CAT_CHARACTER = 4
 CAT_RATING = 9
-
-DEFAULT_SIZE = 448  # fallback si el modelo declara dimensión dinámica
 
 
 class WDTaggerProvider(BaseProvider):
@@ -52,35 +52,23 @@ class WDTaggerProvider(BaseProvider):
         self.replace_underscore = replace_underscore
         self.include_rating = include_rating
 
-        self._session = None
-        self._input_name = None
-        self._label_name = None
-        self._target_size = DEFAULT_SIZE
+        self._engine = OnnxProcess(self.model_path)
         self._names = []        # nombre de tag por índice de salida
         self._cats = []         # categoría por índice de salida
 
     # -- carga perezosa -------------------------------------------------------
     def _ensure_loaded(self):
-        if self._session is not None:
-            return
         try:
-            import onnxruntime as ort
-            self._session = ort.InferenceSession(self.model_path)
+            self._engine.start()
         except Exception as e:  # noqa: BLE001
             raise ProviderError(f"No se pudo cargar el modelo ONNX: {e}") from e
 
-        inp = self._session.get_inputs()[0]
-        self._input_name = inp.name
-        self._label_name = self._session.get_outputs()[0].name
-        # input shape NHWC: [batch, H, W, C]; H/W pueden venir dinámicas
-        try:
-            h = inp.shape[1]
-            if isinstance(h, int) and h > 0:
-                self._target_size = h
-        except (IndexError, TypeError):
-            pass
+        if not self._names:
+            self._load_tags()
 
-        self._load_tags()
+    def close(self):
+        """Termina el proceso del modelo. El siguiente caption() lo vuelve a iniciar."""
+        self._engine.close()
 
     def _load_tags(self):
         names, cats = [], []
@@ -98,7 +86,7 @@ class WDTaggerProvider(BaseProvider):
     # -- preprocesado ---------------------------------------------------------
     def _preprocess(self, image_path):
         with Image.open(image_path) as img:
-            return wd_input(img, self._target_size)
+            return wd_input(img, self._engine.size)
 
     # -- API de provider ------------------------------------------------------
     def list_models(self):
@@ -107,7 +95,7 @@ class WDTaggerProvider(BaseProvider):
     def test_connection(self):
         try:
             self._ensure_loaded()
-            return True, f"OK — {len(self._names)} tags, entrada {self._target_size}px"
+            return True, f"OK — {len(self._names)} tags, entrada {self._engine.size}px"
         except Exception as e:  # noqa: BLE001
             return False, str(e)
 
@@ -126,9 +114,12 @@ class WDTaggerProvider(BaseProvider):
             raise ProviderError(f"No se pudo preparar la imagen: {e}") from e
 
         try:
-            preds = self._session.run([self._label_name], {self._input_name: batch})[0][0]
+            preds = self._engine.run(batch)
         except Exception as e:  # noqa: BLE001
             raise ProviderError(f"Fallo en la inferencia ONNX: {e}") from e
+
+        if len(preds) != len(self._names):
+            raise ProviderError(f"El modelo dio {len(preds)} valores y el CSV tiene {len(self._names)} tags")
 
         general, character = [], []
         for i, prob in enumerate(preds):

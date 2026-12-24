@@ -80,6 +80,11 @@ class CaptionWorker(QThread):
             self.error.emit("", str(exc))
             self.batch_failed.emit(str(exc))
         finally:
+            for provider in self.providers.values():
+                try:
+                    provider.close()
+                except Exception:  # noqa: BLE001 — el lote ya terminó
+                    log.exception("Provider close failed")
             self.finished_all.emit(self._processed, self._skipped)
 
     def _prepare_native(self):

@@ -73,6 +73,9 @@ class BaseProvider:
         """
         raise NotImplementedError
 
+    def close(self):
+        """Libera recursos locales al terminar un lote. Por defecto no hay nada."""
+
     def test_connection(self):
         """Prueba la conexión. Retorna (ok: bool, mensaje: str)."""
         try:

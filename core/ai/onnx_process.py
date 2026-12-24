@@ -5,14 +5,14 @@ se congelaba ~1.5 s aunque la carga ocurriera en un QThread. En otro proceso la
 interfaz sigue viva, y cerrarlo devuelve la memoria del modelo.
 
 Este mismo archivo es el programa hijo. Protocolo por tuberías: el hijo responde
-tramas `estado (1 byte) + longitud (8 bytes) + datos`; la entrada es un lote
-float32 de forma fija.
+tramas `estado (1 byte) + longitud (8 bytes) + datos`. La primera confirma la carga
+y trae el lado de la imagen; después, cada entrada es un float32 [1, lado, lado, 3].
 """
 import os
 import struct
 import sys
 
-SHAPE = (1, 448, 448, 3)
+DEFAULT_SIZE = 448  # si el modelo declara dimensión dinámica
 HEADER = struct.Struct("<BQ")
 
 
@@ -25,22 +25,32 @@ class OnnxProcess:
         # defecto (solo núcleos físicos) en un Ryzen 7 5700X, con la misma salida.
         self.threads = threads or os.cpu_count() or 1
         self.proc = None
+        self.size = None  # lado de entrada; se conoce al cargar el modelo
 
     def run(self, batch):
         import numpy as np
 
         batch = np.ascontiguousarray(batch, dtype="<f4")
-        if batch.shape != SHAPE:
+        self.start()
+        if batch.shape != (1, self.size, self.size, 3):
             raise RuntimeError(f"wd_input_shape {batch.shape}")
+
+        def infer():
+            self.proc.stdin.write(memoryview(batch).cast("B"))
+            self.proc.stdin.flush()
+            return np.frombuffer(self._reply(self.proc), "<f4")
+        return self._guard(infer)
+
+    def start(self):
+        """Carga el modelo si no está cargado (o si el proceso anterior murió)."""
+        if self.proc is None or self.proc.poll() is not None:
+            self._guard(self._start)
+
+    def _guard(self, action):
         # RuntimeError y no OSError: quien escanea trata OSError como «imagen omitida»,
         # y un motor caído no debe convertir la carpeta entera en omisiones.
         try:
-            if self.proc is None or self.proc.poll() is not None:
-                self._start()
-            proc = self.proc
-            proc.stdin.write(memoryview(batch).cast("B"))
-            proc.stdin.flush()
-            return np.frombuffer(self._reply(proc), "<f4")
+            return action()
         except (OSError, EOFError, ValueError, AttributeError) as exc:
             self.close()
             raise RuntimeError(f"wd_engine_stopped {exc}".strip()) from exc
@@ -58,7 +68,7 @@ class OnnxProcess:
         self.proc = lanzar([sys.executable, "-I", os.path.abspath(__file__), self.model, str(self.threads)],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         weakref.finalize(self, _stop, self.proc)
-        self._reply(self.proc)  # modelo cargado
+        self.size = int.from_bytes(self._reply(self.proc), "little")
 
     @staticmethod
     def _reply(proc):
@@ -107,14 +117,18 @@ def _child(model, threads):
         options = ort.SessionOptions()
         options.intra_op_num_threads = int(threads)
         session = ort.InferenceSession(model, options)
-        name = session.get_inputs()[0].name
-        send(b"")
-        size = int(np.prod(SHAPE)) * 4
+        entry = session.get_inputs()[0]
+        name, side = entry.name, entry.shape[1]
+        if not isinstance(side, int) or side <= 0:
+            side = DEFAULT_SIZE
+        shape = (1, side, side, 3)
+        send(side.to_bytes(4, "little"))
+        size = side * side * 3 * 4
         while True:
             data = sys.stdin.buffer.read(size)
             if len(data) != size:
                 return
-            batch = np.frombuffer(data, "<f4").reshape(SHAPE)
+            batch = np.frombuffer(data, "<f4").reshape(shape)
             send(session.run(None, {name: batch})[0][0].astype("<f4").tobytes())
     except Exception as exc:
         send(f"{type(exc).__name__}: {exc}".encode("utf-8"), 1)
