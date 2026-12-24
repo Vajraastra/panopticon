@@ -16,18 +16,6 @@ from core.paths import ProjectPaths
 from core.wd_input import wd_input
 
 
-def frame_plan(image):
-    """Bound compositing cost, especially on large animated canvases."""
-    pixels = image.width * image.height
-    if pixels > 100_000_000 or max(image.size) > 32768:
-        raise ValueError(f"image_limit {image.width}x{image.height}")
-    if not getattr(image, "is_animated", False):
-        return (0,), 1
-    count = image.n_frames
-    span = min(count, 360, max(1, 180_000_000 // pixels))
-    return tuple(sorted({0, span // 2, span - 1})), count
-
-
 def reduced_frame(image, edge):
     if image.width * image.height > 100_000_000 or max(image.size) > 32768:
         raise ValueError(f"image_limit {image.width}x{image.height}")
@@ -54,6 +42,7 @@ class TopicIndex:
         self.issues = []
         self.samples = {}
         self.stopping = lambda: False
+        self.counts = {}
 
     def open(self):
         self.database.parent.mkdir(exist_ok=True)
@@ -84,25 +73,66 @@ class TopicIndex:
         self.character = False
         self.size = len(rows)
         stat = model.stat()
-        self.version = f"wd-general-v1:{stat.st_size}:{stat.st_mtime_ns}:{hashlib.sha256(labels).hexdigest()}"
+        self.version = f"wd-first-frame-v2:{stat.st_size}:{stat.st_mtime_ns}:{hashlib.sha256(labels).hexdigest()}"
         with closing(self.open()) as db:
             self.blocked = {row[0] for row in db.execute("SELECT name FROM blocked_characters")}
             self.general_version = self.version
             self.profiles = {row[0] for row in db.execute("SELECT name FROM character_filters")}
+            self._counts(db)
             return list(db.execute("SELECT * FROM topics ORDER BY name COLLATE NOCASE")), self.names
+
+    def _counts(self, db, name=None):
+        # Count by digest, including saved feedback from older feature versions.
+        if name is None:
+            self.counts.clear()
+        else:
+            self.counts.pop(name, None)
+        for key, pos, neg, missing in db.execute("""
+            SELECT e.name, SUM(e.vote), COUNT(*) - SUM(e.vote), SUM(f.sha IS NULL)
+            FROM examples e LEFT JOIN character_filters c ON c.name=e.name
+            LEFT JOIN features f ON f.sha=e.sha AND f.version=CASE WHEN c.name IS NULL
+                THEN ? ELSE ? END
+            WHERE (? IS NULL OR e.name=?) GROUP BY e.name
+        """, (self.general_version, self.general_version + ":character-v1", name, name)):
+            self.counts[key] = pos, neg, missing
+
+    def review_round(self, config, pool, skipped, stop):
+        """Update scores from local features only, keeping the scan's exclusions."""
+        name, tags, _, cutoff = config
+        character = name in self.profiles
+        version = self.general_version + (":character-v1" if character else "")
+        vocab = self.characters if character else self.names
+        offset = len(self.names) if character else 0
+        columns = [offset + vocab.index(t) for t in tags if not t.startswith("except:")]
+        updated = []
+        with closing(self.open()) as db:
+            votes, pos, neg = self._examples(db, name, character)
+            self._counts(db, name)
+            for _, path, digest, identity in pool:
+                if stop():
+                    return None
+                if digest in votes:
+                    if character and votes[digest]:
+                        updated.append((1., path, digest, identity))
+                    continue
+                row = db.execute("SELECT vector FROM features WHERE version=? AND sha=?",
+                                 (version, digest)).fetchone()
+                if row is None:
+                    raise ValueError("missing_features")
+                vector = np.frombuffer(row[0], "<f2").astype(np.float32)
+                score = self._score(vector, columns, pos, neg, character)
+                updated.append((score, path, digest, identity))
+        updated.sort(key=lambda row: -row[0])
+        return updated, boundary_examples(updated, cutoff, skipped.union(votes))
+
 
     def infer(self, stream):
         with Image.open(stream) as image:
-            plan, total = frame_plan(image)
-            self.sample = (plan,total)
-            vectors = []
-            for frame in plan:
-                if self.stopping():
-                    raise InterruptedError("cancelled")
-                image.seek(frame)
-                batch = wd_input(reduced_frame(image,448),448)
-                vectors.append(self.predict(batch))
-            return np.maximum.reduce(vectors)
+            if self.stopping():
+                raise InterruptedError("cancelled")
+            # Image.open starts at frame zero. Avoid counting frames in long GIFs.
+            self.animated = getattr(image, "is_animated", False)
+            return self.predict(wd_input(reduced_frame(image, 448), 448))
 
     def predict(self, batch):
         if self.session is None:
@@ -136,10 +166,10 @@ class TopicIndex:
             sha = sha256.hexdigest()
             if identity_of(os.fstat(f.fileno())) != identity:
                 raise ValueError("changed")
-            sample = db.execute("SELECT frames,total FROM sampling WHERE version=? AND sha=?",
+            sample = db.execute("SELECT 1 FROM sampling WHERE version=? AND sha=?",
                                 (self.version,sha)).fetchone()
             if sample:
-                self.samples[path] = (tuple(json.loads(sample[0])),sample[1])
+                self.samples[path] = True
             if identity_only:
                 return sha, identity, None
             row = db.execute("SELECT vector FROM features WHERE version=? AND sha=?",
@@ -148,16 +178,15 @@ class TopicIndex:
                 vector = np.frombuffer(row[0], "<f2")
             else:
                 f.seek(0)
-                self.sample = ((0,),1)
+                self.animated = False
                 vector = self.infer(f)
                 if identity_of(path.stat()) != identity:
                     raise ValueError("changed")
-                plan,total = self.sample
                 with db:
-                    if total>1:
-                        self.samples[path] = self.sample
+                    if self.animated:
+                        self.samples[path] = True
                         db.execute("INSERT OR REPLACE INTO sampling VALUES(?,?,?,?)",
-                                   (self.version,sha,json.dumps(plan),total))
+                                   (self.version,sha,"[0]",None))
                     db.execute("INSERT OR IGNORE INTO features VALUES(?,?,?)",
                                (self.version, sha, vector.tobytes()))
             if self.character and self.cache_general:
@@ -177,6 +206,7 @@ class TopicIndex:
                 db.execute("DELETE FROM examples WHERE name=? AND sha=?", (name, sha))
             else:
                 db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,?)", (name, sha, value))
+            self._counts(db, name)
 
     def set_blocked(self, name, enabled):
         if name not in self.profiles:
@@ -267,6 +297,7 @@ class TopicIndex:
                 if seed:
                     db.execute("INSERT OR REPLACE INTO examples VALUES(?,?,1)", (name, sha))
             votes, pos, neg = self._examples(db, name, character)
+            self._counts(db, name)
             blocks = [] if previous else [self._condition(db, n, True) for n in self.blocked if n != name]
             required = (self._condition(db, required_topic, False)
                         if character and required_topic and not previous else None)
@@ -308,6 +339,25 @@ class TopicIndex:
                 if collect_all or score * 100 >= cutoff:
                     results.append((score, path, digest, identity))
         return sorted(results, key=lambda r: -r[0]), skipped, len(votes)
+
+
+def boundary_examples(rows, cutoff, excluded, limit=12):
+    """Alternate nearest unseen examples on either side. Fill from the available side."""
+    groups = ([], [])
+    seen = set(excluded)
+    for row in rows:
+        if row[2] in seen:
+            continue
+        seen.add(row[2])
+        groups[int(row[0] * 100 >= cutoff)].append(row)
+    for side in groups:
+        side.sort(key=lambda row: abs(row[0] * 100 - cutoff), reverse=True)
+    batch = []
+    while len(batch) < limit and any(groups):
+        for side in groups:
+            if side and len(batch) < limit:
+                batch.append(side.pop())
+    return batch
 
 
 def unit(v):

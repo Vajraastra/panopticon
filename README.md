@@ -1272,18 +1272,26 @@ actions**, even if you saved a review first.
   Save examples only is on by default. Turning it off allows discard marks in
   the current set. Library searches only record feedback. Scores rank candidates
   for human review and are not probabilities.
+- **Teach filter.** After scanning, check this option even if the threshold
+  hides every match. Review up to 12 distinct, unlabelled images per round,
+  alternating just below and above the cutoff when available. Right-click to
+  vote or skip. Skips are deferred for this scan. Discard and transfer actions
+  are disabled. Completing a round or leaving teaching updates scores from
+  cached WD features. The scope, explicit exclusions and blocked characters
+  still apply. Saved votes are separate from measured accuracy. Old examples
+  need current features to affect similarity. Revisit the source with a normal
+  scan, then rescan or start teaching. No LLM is required for this workflow.
 - **Characters.** Open the results in Pickler to curate them. Select a saved
   topic to require both matches. Ignore in other searches hides the character
   elsewhere while keeping direct searches available. Confirm examples from
   different artists. Similar appearance can produce false matches.
-- **Describe in words.** With one chat model loaded in LM Studio on local port
-  1234, Pickler sends the entered description to the local server for editable
-  tag suggestions. Images and file paths stay out of the request. A limited
-  vocabulary is available without the server. Review included and excluded
-  tags before saving. Notes are for personal reference.
+- **Describe in words.** The internal model receives only the description and tag
+  instructions. Check suggested tags before saving. With the internal engine disabled,
+  the legacy LM Studio integration expects one chat model on localhost port 1234.
+  Basic vocabulary remains available offline. Notes are for personal reference.
 - **Similar sets.** Find variants by composition, outlines and color. Archives
-  are excluded. Sets compare the first animation frame, while topic searches
-  can sample up to three. Click an image to enlarge it or tick its box directly.
+  are excluded. Sets, topics and character searches use only the first
+  frame of each animation. Click an image to enlarge it or tick its box directly.
   Green protects, yellow moves to the chosen destination or picked, and red
   moves to discarded. Each mode remembers its own marks across sets. Right-click
   for a single image, a selection or an entire set. Check the count and destination
@@ -1344,3 +1352,22 @@ and Cherry validation remains open.
 Business Source License 1.1 — free for non-commercial use.  
 Commercial use requires a separate license. See [LICENSE](LICENSE) for details.  
 Converts to MIT on 2030-04-18.
+
+### Local inference for Pickler and Dataset Tagger
+
+Settings → Local inference scans ~/.lmstudio/models for main GGUF files. Select
+a first shard or browse elsewhere. Check the suggested mmproj before vision use.
+Save stores paths, device, context and idle timeout locally in data/local_llm.json.
+Save and test also starts the server. Disable unloads it and restores the external
+default. Dataset Tagger → Internal selects panopticon://internal and loads the model.
+Reselect Internal after changing models. Pickler uses the engine only for descriptions.
+WD scans and similarity grouping run independently.
+
+This Windows installation uses the llama.cpp b13638 CUDA 13.5 server, its DLLs and
+CUDA runtime in models/llama-server/b13638-cuda-13.5/ (local only, excluded from Git).
+Provision these binaries separately on a fresh checkout. Model files are read in place.
+The process lifecycle is adapted from Rena. Each running application manages its own
+memory. Choose CPU or a specific CUDA device when other processes occupy the GPUs.
+Requests are serialized, use a temporary key and loopback port, and release the model
+after the configured idle period. There is no cross-application GPU scheduler.
+Run scripts/local_llm_selftest.py for isolated tests without a real GGUF.

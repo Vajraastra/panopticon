@@ -427,7 +427,8 @@ class DatasetTaggerView(WorkerViewLifecycle, QWidget):
         # --- provider / endpoint ---
         self._sec_provider = self._section(self._tr("tagger.sec.provider", "Provider (local OpenAI-compatible)"))
         lay.addWidget(self._sec_provider)
-        self.edit_endpoint = QLineEdit("http://localhost:1234/v1")
+        from core.ai import local_llm
+        self.edit_endpoint = QLineEdit(local_llm.INTERNAL if local_llm.settings()["model"] else "http://localhost:1234/v1")
         self.edit_endpoint.setPlaceholderText("http://localhost:1234/v1")
         self.edit_endpoint.setToolTip(self._tr(
             "tagger.endpoint_tip",
@@ -455,6 +456,10 @@ class DatasetTaggerView(WorkerViewLifecycle, QWidget):
             "Checks that the address responds and fetches the list of models it offers, "
             "so you can pick one below."))
         self.btn_test.clicked.connect(self._test_connection)
+        self.btn_internal = QPushButton(self._tr("llm.internal", "Internal"))
+        self.btn_internal.setToolTip(self._tr("llm.internal_tip", "Load the GGUF selected in Settings."))
+        self.btn_internal.clicked.connect(self._use_internal)
+        btn_row.addWidget(self.btn_internal)
         btn_row.addWidget(self.btn_discover)
         btn_row.addWidget(self.btn_test)
         lay.addLayout(btn_row)
@@ -475,7 +480,7 @@ class DatasetTaggerView(WorkerViewLifecycle, QWidget):
         lay.addWidget(self.lbl_vision_warn)
         # Solo se muestran cuando la corrida usa el VLM (ver _refresh_engine_ui).
         self._vlm_widgets = (self._sec_provider, self.edit_endpoint, self.edit_apikey,
-                             self.btn_discover, self.btn_test, self.lbl_endpoint_model,
+                             self.btn_internal, self.btn_discover, self.btn_test, self.lbl_endpoint_model,
                              self.combo_endpoint_model, self.lbl_vision_warn)
 
         # --- trigger / prefix / suffix ---
@@ -1055,6 +1060,18 @@ class DatasetTaggerView(WorkerViewLifecycle, QWidget):
         self._set_endpoint_models(best["models"], prefer_vision=True)
         self.status.setText(self._tr("tagger.found", "Found {0} at {1}")
                             .format(best["label"], best["base_url"]))
+
+    def _use_internal(self):
+        from core.ai import local_llm
+        if self._closing or self._conn is not None:
+            return
+        if not local_llm.settings()["model"]:
+            self.status.setText(self._tr("llm.model_tip", "Select a GGUF in Settings."))
+            return
+        self.edit_apikey.clear()
+        self.edit_endpoint.setText(local_llm.INTERNAL)
+        self._set_endpoint_models([])
+        self._test_connection()
 
     def _test_connection(self):
         if self._closing or self._conn is not None:

@@ -7,6 +7,7 @@ caso local de la v1 del Dataset Tagger sin añadir dependencias (solo requests).
 """
 import logging
 import requests
+from core.ai import local_llm
 from .base_provider import BaseProvider, ProviderError, encode_image
 
 log = logging.getLogger(__name__)
@@ -21,7 +22,15 @@ class OpenAICompatProvider(BaseProvider):
             h["Authorization"] = f"Bearer {self.api_key}"
         return h
 
+    def _internal(self, payload=None, vision=False):
+        try:
+            return local_llm.engine.request(payload, vision=vision)
+        except local_llm.EngineError as exc:
+            raise ProviderError(str(exc)) from exc
+
     def list_models(self):
+        if self.base_url == local_llm.INTERNAL:
+            return self._internal()
         try:
             r = requests.get(f"{self.base_url}/models", headers=self._headers(),
                              timeout=self.timeout)
@@ -51,6 +60,8 @@ class OpenAICompatProvider(BaseProvider):
             "temperature": 0.2,
             "max_tokens": 512,
         }
+        if self.base_url == local_llm.INTERNAL:
+            return self._internal(payload, vision=True)
         try:
             r = requests.post(f"{self.base_url}/chat/completions", headers=self._headers(),
                               json=payload, timeout=self.timeout)
@@ -72,6 +83,8 @@ class OpenAICompatProvider(BaseProvider):
             "temperature": 0.3,
             "max_tokens": 512,
         }
+        if self.base_url == local_llm.INTERNAL:
+            return self._internal(payload)
         try:
             r = requests.post(f"{self.base_url}/chat/completions", headers=self._headers(),
                               json=payload, timeout=self.timeout)

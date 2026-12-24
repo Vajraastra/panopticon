@@ -29,8 +29,7 @@ def sample_paths(paths, limit):
 
 
 def sampled_preview(path, metadata, cancel, loader, samples):
-    sample = samples.get(Path(path))
-    if sample is None:
+    if Path(path) not in samples:
         try:
             result = loader(path,metadata,cancel)
             if not result or not result["image"].isNull() or cancel.is_set():
@@ -38,33 +37,22 @@ def sampled_preview(path, metadata, cancel, loader, samples):
         except ValueError as exc:
             if str(exc) != "preview_pixel_limit":
                 raise
-        sample = ((0,),1)
     from PIL import Image
-    from PySide6.QtGui import QImage, QPainter
+    from PySide6.QtGui import QImage
     before = _identity(path)
     if not before or before[2] > 256*1024**2:
         raise ValueError("preview_file_limit")
-    plan,total = sample
     with Image.open(path) as image:
         width,height = image.size
-        scale = min(1, 1350/width, 1500/(height*len(plan)))
+        scale = min(1, 1350/width, 1500/height)
         w,h = max(1,round(width*scale)),max(1,round(height*scale))
-        strip = QImage(w,h*len(plan),QImage.Format_RGBA8888)
-        strip.fill(Qt.transparent)
-        painter = QPainter(strip)
-        try:
-            for i,frame in enumerate(plan):
-                if cancel.is_set():
-                    return None
-                image.seek(frame)
-                pic = reduced_frame(image, max(w,h)).resize((w,h)).convert("RGBA")
-                raw = pic.tobytes()
-                painter.drawImage(0,i*h,QImage(raw,w,h,w*4,QImage.Format_RGBA8888))
-        finally:
-            painter.end()
+        if cancel.is_set():
+            return None
+        pic = reduced_frame(image, max(w,h)).resize((w,h)).convert("RGBA")
+        preview = QImage(pic.tobytes(),w,h,w*4,QImage.Format_RGBA8888).copy()
     if before is None or _identity(path)!=before:
         raise ValueError("changed")
-    return dict(path=path,image=strip,identity=before,
+    return dict(path=path,image=preview,identity=before,
                 caption_identity=_identity(Path(path).with_suffix(".txt")))
 
 
@@ -138,6 +126,7 @@ class TopicDialog(QDialog):
         self.resize(min(1650,int(screen.width()*.94)), min(1050,int(screen.height()*.91)))
         self.page = 0
         self.pool = []
+        self.deferred = set()
         self.generation = 0
         from core.image_preview import load_preview
         def thumb_loader(path,metadata,cancel):
@@ -285,6 +274,13 @@ class TopicDialog(QDialog):
         layout.addWidget(self.status)
         actions = QHBoxLayout()
         layout.addLayout(actions)
+        self.teach = QCheckBox(self.t("learn","Teach filter"))
+        self.teach.setToolTip(self.t("learn_tip","Review up to 12 unlabelled images near the cutoff, including misses. Files stay in place."))
+        self.teach.toggled.connect(self.refresh_round)
+        actions.addWidget(self.teach)
+        self.learning = QLabel()
+        self.learning.setToolTip(self.t("counts_tip","Saved examples across all folders. These counts do not measure accuracy."))
+        actions.addWidget(self.learning)
         self.save_filter = self.button(actions, self.t("save_only", "Save filter"),
             self.t("save_tip", "Save the filter without scanning the set"), lambda: self.scan(True))
         self.zoom_label = QLabel(parent.tr("tool.pickler.sets.size","Thumbnails"))
@@ -298,7 +294,7 @@ class TopicDialog(QDialog):
         actions.addWidget(self.zoom)
         actions.addStretch()
         self.stop = self.button(actions,self.t("stop",'Stop'),self.t("stop_after_the_current_image_and",'Stop after the current image and keep cached work'),self.cancel)
-        self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Save settings and scan images and animations locally.'),lambda: self.scan())
+        self.go = self.button(actions,self.t("save_and_scan",'Save and scan'),self.t("rank_still_images_locally_excludes_archives",'Scan locally. Only the first frame of each animation is analyzed.'),lambda: self.scan())
         primary(self.go)
         self.fields = [self.library,self.kind,self.describe,self.exclude,self.new_filter,self.save_filter,self.scope,self.topics,self.name,self.note,self.options,self.tags,self.cut,self.example,self.previous,line.itemAt(1).widget()]
         self.topics.currentIndexChanged.connect(self.choose)
@@ -396,7 +392,7 @@ class TopicDialog(QDialog):
         self.run_task(lambda _: self.engine.set_blocked(name,checked), lambda _: self.enable())
 
     def open_results(self):
-        if self.job or self.exiting or not self.rows or self.previous.isChecked():
+        if self.job or self.exiting or not self.rows or self.previous.isChecked() or self.teach.isChecked():
             return
         if self.parent()._staged:
             self.status.setText(self.t("pending_marks","Apply or undo pending marks in Pickler before replacing the set."))
@@ -460,14 +456,13 @@ class TopicDialog(QDialog):
                 if detail.startswith(code):
                     reason = self.t(code,code) + detail[len(code):]
             listing.addItem(f"{path.name}  ·  {kind}  ·  {reason}")
-        for path,(frames,total) in self.engine.samples.items():
-            listing.addItem(f"{path.name}  ·  {self.frame_text(frames,total)}")
+        for path in self.engine.samples:
+            listing.addItem(f"{path.name}  ·  {self.frame_text()}")
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.open()
 
-    def frame_text(self,frames,total):
-        return self.t("frames","Sampled frames {frames} of {total}").format(
-            frames=", ".join(str(i+1) for i in frames),total=total)
+    def frame_text(self):
+        return self.t("frames","First frame only")
 
     def progress(self,i,total,count,failed):
         self.bar.setRange(0,max(1,total))
@@ -499,6 +494,16 @@ class TopicDialog(QDialog):
             w.setEnabled(free)
         creating = self.topics.currentIndex() <= 0
         character = bool(self.kind.currentIndex())
+        teaching = self.teach.isChecked()
+        self.teach.setVisible(teaching or (bool(self.pool) and not self.previous.isChecked()))
+        self.teach.setEnabled(free)
+        self.learning.setVisible(not creating)
+        if free and not creating:
+            pos, neg, missing = self.engine.counts.get(self.topics.currentText(), (0,0,0))
+            label = self.t("counts","Examples: {pos} positive · {neg} negative").format(pos=pos,neg=neg)
+            if missing:
+                label += self.t("pending_vectors"," · {n} need rescanning").format(n=missing)
+            self.learning.setText(label)
         showing = bool(self.rows)
         self.welcome.setVisible(not showing)
         for w in (self.hits,self.image,self.zoom_label,self.zoom):
@@ -516,6 +521,8 @@ class TopicDialog(QDialog):
             else:
                 self.intro_help.setText(self.t("how","Choose Topic or Character.") if creating else
                     self.t("how_saved","Choose a saved filter and a search scope."))
+            if teaching:
+                self.intro_help.setText(self.t("round_done","No more unlabelled images in this scan. Uncheck Teach filter to see matches."))
             self.intro_help.setVisible(not scanning)
             self.intro_next.setText(self.t("how_next","Name the filter and describe it.") if creating else
                 self.t("why_score","Lower the minimum to see more images."))
@@ -578,6 +585,16 @@ class TopicDialog(QDialog):
         for b in [self.yes,self.no,self.discard]:
             b.setEnabled(free and self.reviewed is not None and (b != self.discard or not (self.safe.isChecked() or self.library.isChecked())))
 
+        if teaching:
+            self.go.setVisible(False)
+            self.safe.setVisible(False)
+            self.curate.hide()
+            self.edit.setEnabled(False)
+            for field in self.fields + [self.discard, self.discard_only, self.block, self.condition, self.curate]:
+                field.setEnabled(False)
+            self.mode_hint.setText(self.t("round_help","Vote yes or no, or skip. Each new batch uses your votes. Discards are disabled."))
+        else:
+            self.go.setVisible(True)
         if locked:
             self.discard.setEnabled(False)
             self.mode_hint.setText(self.parent().tr("tool.pickler.sets.protected","Protected in Similar sets."))
@@ -650,7 +667,7 @@ class TopicDialog(QDialog):
 
     def describe_filter(self):
         description, ok = QInputDialog.getText(self, self.describe.text(),
-            self.t("describe_prompt","Describe the subject and exceptions. Only this text goes to LM Studio on 127.0.0.1:1234."))
+            self.t("describe_prompt","Describe the subject and exceptions. Only this text goes to the local model."))
         if not ok or not description.strip():
             return
         names = set(self.names)
@@ -665,7 +682,7 @@ class TopicDialog(QDialog):
 
     def suggested(self, result):
         if result is None:
-            self.status.setText(self.t("no_model","No valid reply. Check the local model and server on port 1234."))
+            self.status.setText(self.t("no_model","No valid reply. Check the model in Settings."))
             return
         tags, unknown = result
         if tags:
@@ -674,7 +691,7 @@ class TopicDialog(QDialog):
             self.tags.setText(", ".join(dict.fromkeys(current + tags)))
         message = self.t("suggest_review","Review the suggested tags before saving.") if tags else self.t("no_tags","No matching tags. Try a reference image.")
         if unknown is None:
-            message = self.t("basic_mode","Basic vocabulary only. Check LM Studio for free text.") + " " + message
+            message = self.t("basic_mode","Basic vocabulary only. Check the model in Settings.") + " " + message
         if unknown:
             message += " " + self.t("ignored","Ignored: ") + ", ".join(unknown)
         self.status.setText(message)
@@ -688,6 +705,10 @@ class TopicDialog(QDialog):
             self.tags.setText((self.tags.text().strip(", ") + ", " + tag).lstrip(", "))
 
     def clear_hits(self):
+        self.teach.blockSignals(True)
+        self.teach.setChecked(False)
+        self.teach.blockSignals(False)
+        self.deferred.clear()
         self.ticket = self.reviewed = None
         self.generation += 1
         self.thumb_queue.clear()
@@ -703,6 +724,8 @@ class TopicDialog(QDialog):
         self.enable()
 
     def scan(self, save_only=False):
+        if self.teach.isChecked():
+            return
         name = self.name.text().strip()
         tags = list(dict.fromkeys(t.strip() for t in self.tags.text().split(",") if t.strip()))
         bad = [t for t in tags if t.removeprefix("except:") not in self.names
@@ -785,7 +808,36 @@ class TopicDialog(QDialog):
         self.seconds = monotonic()-self.started
         self.refilter()
 
+    def refresh_round(self):
+        if self.job or self.exiting or not hasattr(self,"seconds"):
+            return
+        if self.teach.isChecked():
+            self.safe.setChecked(True)
+            self.edit.setChecked(False)
+        self.rows = []
+        self.render_page()
+        self.status.setText(self.t("updating","Updating scores from saved examples…"))
+        config = (*self.config[:3], self.cut.value())
+        pool, deferred = self.pool, self.deferred.copy()
+        def done(result):
+            if result is None:
+                return
+            self.pool, batch = result
+            if self.teach.isChecked():
+                self.rows = batch
+                self.render_page()
+                self.round_status()
+            else:
+                self.refilter()
+        self.run_task(lambda job: self.engine.review_round(config,pool,deferred,job.isInterruptionRequested),done)
+
+    def round_status(self):
+        self.status.setText(self.t("round_status","{n} left in this batch · cutoff {cut} · includes scores below the cutoff").format(
+            n=len(self.rows), cut=self.cut.value()))
+
     def refilter(self):
+        if self.teach.isChecked():
+            return
         if not hasattr(self, "seconds"):
             return
         self.rows = [r for r in self.pool if self.previous.isChecked() or r[0]*100 >= self.cut.value()]
@@ -814,6 +866,8 @@ class TopicDialog(QDialog):
         start = self.page*PAGE
         for i,(score,path,_,identity) in enumerate(self.rows[start:start+PAGE]):
             text = f"{score*100:.1f}"
+            if self.teach.isChecked():
+                text = ("↓ " if score*100 < self.cut.value() else "↑ ") + text
             if self.previous.isChecked():
                 text = self.t("positive","Present") if score else self.t("negative","Absent")
             if path in self.engine.samples:
@@ -871,14 +925,14 @@ class TopicDialog(QDialog):
             self.image.setText(self.t("unavailable_or_changed_rescan",'Unavailable or changed. Rescan.'))
             return
         sample = self.engine.samples.get(Path(value["path"]))
-        self.image.setToolTip(self.frame_text(*sample) if sample else str(value["path"]))
+        self.image.setToolTip(self.frame_text() if sample else str(value["path"]))
         self.image.setPixmap(QPixmap.fromImage(value["image"]).scaled(self.image.size(),Qt.KeepAspectRatio,Qt.SmoothTransformation))
         self.reviewed = value
         self.enable()
 
     def vote(self,v,discard=False):
         if (not self.reviewed or self.job or self.hits.currentRow() < 0
-                or (discard and (self.safe.isChecked() or self.library.isChecked()))):
+                or (discard and (self.safe.isChecked() or self.library.isChecked() or self.teach.isChecked()))):
             return
         _,path,sha,_ = self.rows[self.current_index()]
         value = self.reviewed
@@ -902,6 +956,14 @@ class TopicDialog(QDialog):
         if i<0:
             return
         removed = self.rows.pop(self.current_index())
+        if self.teach.isChecked():
+            self.deferred.add(removed[2])
+            if not self.rows:
+                self.refresh_round()
+            else:
+                self.render_page(i)
+                self.round_status()
+            return
         self.pool.remove(removed)
         self.render_page(i)
         self.status.setText(self.t("remaining","{name} · {n} remaining · rescan to update scores").format(name=self.active,n=len(self.rows)))
@@ -914,6 +976,7 @@ class TopicDialog(QDialog):
         if self.exiting:
             return
         if self.job and self.callback != self.results:
+            self.job.requestInterruption()
             QTimer.singleShot(40,self,self.reject)
             return
         self.exiting = True

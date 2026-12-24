@@ -372,6 +372,15 @@ class MainWindow(QMainWindow):
 
         tf_layout.addLayout(grid)
         layout.addWidget(themes_frame)
+        from core.components.llm_settings import ModelDialog
+        local_model = QPushButton(self.tr("llm.title", "Local inference"))
+        local_model.setToolTip(self.tr("llm.title_tip", "Select a local GGUF for Pickler and Dataset Tagger."))
+        def configure_model():
+            dialog = ModelDialog(self, self.tr)
+            dialog.exec()
+            dialog.deleteLater()
+        local_model.clicked.connect(configure_model)
+        layout.addWidget(local_model)
 
         # ── SAVE & BACK ──────────────────────────────────────────────────────────
         btn_save = QPushButton(self.tr("settings.save_restart", "Save and restart"))
@@ -824,6 +833,8 @@ if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORMTHEME", "xdgdesktopportal")
     app = QApplication(sys.argv)
+    from core.ai.local_llm import engine
+    app.aboutToQuit.connect(engine.close)
     app.aboutToQuit.connect(lambda: close_library_services(permanent=True))
     # Estilo Fusion en TODAS las plataformas: apariencia idéntica Linux/Windows y,
     # en Windows, evita el motor de QSS del estilo nativo, que provoca un access

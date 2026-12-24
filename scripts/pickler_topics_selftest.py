@@ -129,8 +129,43 @@ if __name__ == "__main__":
         assert Path(dialog.reviewed["path"]) == dialog.rows[12][1]
         dialog.cut.setValue(99)
         assert not dialog.rows and not dialog.yes.isEnabled()
-        dialog.cut.setValue(0)
+        from unittest.mock import patch
+        from core.visual_topics import boundary_examples
+        near = [(x/100, None, str(x), None) for x in [90,51,51,50,49,48,20]]
+        assert [r[2] for r in boundary_examples(near,50,{"50"},4)] == ["49","51","48","90"]
+        assert len(boundary_examples(near,0,set())) == 6
+        assert dialog.teach.isVisible()
+        with patch.object(engine,"infer",side_effect=AssertionError("cache only")):
+            dialog.teach.click()
+            wait(lambda: dialog.yes.isEnabled())
+            assert len(dialog.rows)==12 and dialog.safe.isChecked() and not dialog.discard.isEnabled()
+            assert all(row[0]*100 < 99 for row in dialog.rows)
+            first = dialog.rows[0][2]
+            dialog.vote(1,True)
+            assert not view._staged and not dialog.job
+            decide(dialog.yes)
+            wait(lambda: dialog.yes.isEnabled())
+            assert engine.counts["blue"] == (1,0,0)
+            second = dialog.rows[0][2]
+            decide(dialog.no)
+            wait(lambda: dialog.yes.isEnabled())
+            assert engine.counts["blue"] == (1,1,0)
+            for _ in range(10):
+                dialog.advance()
+                wait(lambda: dialog.yes.isEnabled())
+            assert len(dialog.rows)==12 and not dialog.deferred.intersection(row[2] for row in dialog.rows)
+            dialog.teach.click()
+            wait(lambda: not dialog.job)
+            assert not dialog.rows and dialog.safe.isChecked() and not view._staged
+            dialog.cut.setValue(0)
+            assert len(dialog.rows)==48
+            engine.vote("blue",first,None)
+            engine.vote("blue",second,None)
+        dialog.safe.setChecked(False)
+        dialog.go.click()
+        wait(lambda: dialog.yes.isEnabled())
         assert len(dialog.rows)==50 and dialog.page==0
+        print("OK: safe active review, below-cutoff results, deduplication and cached rounds")
         dialog.scope.setCurrentIndex(1)
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
@@ -167,7 +202,7 @@ if __name__ == "__main__":
         dialog.library.click()
         assert dialog.safe.isChecked() and not dialog.safe.isEnabled()
         assert dialog.names == ["hero","rival"]
-        with patch("core.visual_search.requests.Session") as session:
+        with patch("core.ai.local_llm.settings", return_value={"model":""}), patch("core.visual_search.requests.Session") as session:
             inventory = session.return_value.__enter__.return_value.get.return_value
             inventory.json.return_value = {"models":[{"type":"llm","loaded_instances":[{"id":"test"}]}]}
             response = session.return_value.__enter__.return_value.post.return_value
@@ -224,6 +259,17 @@ if __name__ == "__main__":
         dialog.scope.setCurrentIndex(dialog.scope.count()-1)
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
+        known = {row[2] for row in dialog.rows if row[0]==1.0}
+        assert known
+        dialog.teach.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert not known.intersection(r[2] for r in dialog.rows)
+        assert not dialog.curate.isEnabled() and not dialog.discard_only.isEnabled()
+        dialog.open_results()
+        assert not dialog.handoff and not view._staged
+        dialog.teach.click()
+        wait(lambda: dialog.yes.isEnabled())
+        assert known <= {row[2] for row in dialog.rows}
         expected = tuple(r[1] for r in dialog.rows)
         dialog.curate.click()
         assert dialog.handoff == expected and len(expected)==64 and not view._staged
@@ -268,15 +314,35 @@ if __name__ == "__main__":
             return engine.scan(("motion",["blue"],"",50),[animation,large,broken],None,
                                lambda:False,lambda *args:None)
         hits,errors,_ = analyze()
-        assert len(hits)==2 and errors==1 and engine.issues[0][0]==broken
-        assert len(calls)==4 and engine.samples[animation]==((0,1,2),3)
-        assert calls[0][2]>240 and calls[2][0]>240
+        assert [hit[1] for hit in hits] == [large] and errors==1 and engine.issues[0][0]==broken
+        assert len(calls)==2 and animation in engine.samples
+        assert calls[0][2]>240 and calls[1][0]>240
         from modules.pickler.ui.topics import sampled_preview
         from threading import Event
         strip=sampled_preview(str(animation),None,Event(),None,engine.samples)
-        assert strip["image"].height()==96
-        assert strip["image"].pixelColor(20,80).blue()>240
+        assert strip["image"].height()==32
+        assert strip["image"].pixelColor(20,16).red()>240
         analyze()
-        assert len(calls)==4 and animation in engine.samples
-        print("OK: GIF, normalization, cache, report, sampled preview")
+        assert len(calls)==2 and animation in engine.samples
+        print("OK: first GIF frame only, normalization, cache, report, sampled preview")
+        cfg = ("contrast",["red"],"",50)
+        pool,_,_ = engine.scan(cfg,[animation,large],None,lambda:False,lambda *a:None,collect_all=True)
+        assert len(pool)==2
+        first, second = pool
+        engine.vote("contrast",first[2],1)
+        # A new digest with the same cached red features must react to a corrected vote.
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(engine.database)) as db, db:
+            db.execute("INSERT INTO features SELECT version,'another',vector FROM features WHERE sha=? AND version=?",
+                       (first[2],engine.general_version))
+        other = (0.,animation,"another",first[3])
+        higher,_ = engine.review_round(cfg,[other],set(),lambda:False)
+        engine.vote("contrast",first[2],0)
+        lower,_ = engine.review_round(cfg,[other],set(),lambda:False)
+        assert higher[0][0] > lower[0][0] and engine.counts["contrast"] == (0,1,0)
+        assert engine.review_round(cfg,[other],set(),lambda:True) is None
+        engine.vote("contrast","legacy",1)
+        assert engine.counts["contrast"] == (1,1,1)
+        print("OK: cached score changes, correction, cancellation, pending features")
         print("OK: topic, votes, staged discard, undo, cache and persistence")
