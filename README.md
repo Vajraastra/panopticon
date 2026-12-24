@@ -1260,6 +1260,52 @@ full scans; other mutations still invalidate it normally. Validating the real
 migration remains open. Folder spelling and portable Cherry data remain preserved.
 [Windows supports case rules per directory](https://learn.microsoft.com/en-us/windows/wsl/case-sensitivity).
 
+### Pickler review workflow
+
+Open a folder for manual review, or use **Visual topics** to search indexed images
+across folders. Start with a sample of 50. Scanning and checking boxes leave the
+original files in place. **Applying decisions or closing Pickler executes confirmed
+actions**, even if you saved a review first.
+
+- **Visual topics.** Choose Topic or Character, give the filter a name and add
+  tags or a reference image. Right-click a result to record feedback or skip it.
+  Save examples only is on by default. Turning it off allows discard marks in
+  the current set. Library searches only record feedback. Scores rank candidates
+  for human review and are not probabilities.
+- **Characters.** Open the results in Pickler to curate them. Select a saved
+  topic to require both matches. Ignore in other searches hides the character
+  elsewhere while keeping direct searches available. Confirm examples from
+  different artists. Similar appearance can produce false matches.
+- **Describe in words.** With one chat model loaded in LM Studio on local port
+  1234, Pickler sends the entered description to the local server for editable
+  tag suggestions. Images and file paths stay out of the request. A limited
+  vocabulary is available without the server. Review included and excluded
+  tags before saving. Notes are for personal reference.
+- **Similar sets.** Find variants by composition, outlines and color. Archives
+  are excluded. Sets compare the first animation frame, while topic searches
+  can sample up to three. Click an image to enlarge it or tick its box directly.
+  Green protects, yellow moves to the chosen destination or picked, and red
+  moves to discarded. Each mode remembers its own marks across sets. Right-click
+  for a single image, a selection or an entire set. Check the count and destination
+  before confirming. Undo batch restores the latest pending batch in this search.
+
+#### Save and resume
+
+Choose **Sessions > Save session** in the viewer or **Save session** in Similar
+sets. This manual checkpoint records the remaining file order, viewer position,
+variant groups, selected variant, display settings and draft marks. It excludes
+confirmed transfers, undo history and custom destinations. Check pending actions
+before closing and reselect any custom destination before confirming a move.
+
+Choose **Sessions > Resume session**, select a checkpoint and open Similar sets
+to continue. Resuming replaces the current selection and undo history. It skips
+missing files and entries whose image or caption identity changed. Resuming
+never queues transfers. Keep both local databases outside version control.
+Review checkpoints live in `data/pickler_sessions.db` and filters, examples and
+cached features live in `data/visual_topics.db`.
+
+#### Manual decisions and transfer safety
+
 In Pickler, choose Move, Copy, or Discard in the sidebar and use the main button
 to mark the displayed image. D also marks an image for discard. Ctrl+Z removes the
 latest pending mark. Apply decisions or close Pickler to run the marked actions in order.
