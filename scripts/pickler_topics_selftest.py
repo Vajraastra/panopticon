@@ -58,10 +58,17 @@ if __name__ == "__main__":
             assert Path(dialog.reviewed["path"]) == dialog.rows[dialog.current_index()][1]
             action.trigger()
 
+        assert dialog.welcome.isVisible() and dialog.editor.isVisible() and dialog.zoom.isHidden()
+        assert not dialog.edit.isVisible() and dialog.safe.isChecked()
         dialog.name.setText("test")
         dialog.go.click()
         wait(lambda: dialog.yes.isEnabled())
         assert len(dialog.rows) == 3
+        assert dialog.editor.isHidden() and dialog.zoom.isVisible() and dialog.edit.isVisible()
+        dialog.edit.click()
+        assert dialog.editor.isVisible()
+        dialog.edit.click()
+        assert dialog.editor.isHidden() and len(dialog.rows)==3
         wait(lambda: not dialog.hits.item(0).icon().isNull())
         assert not dialog.discard.isEnabled()
         dialog.vote(1, True)

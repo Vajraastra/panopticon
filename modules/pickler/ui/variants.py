@@ -2,9 +2,9 @@
 from PySide6.QtCore import Qt, QSize, QTimer, QRect
 from PySide6.QtGui import QIcon, QPixmap, QImage, QColor, QPainter, QPen
 from PySide6.QtWidgets import (QDialog, QHBoxLayout, QVBoxLayout, QLabel, QPushButton,
-    QButtonGroup, QSlider, QStyledItemDelegate, QStyle, QListWidget, QListView, QComboBox, QCheckBox, QMenu, QSizePolicy, QProgressBar)
+    QWidget, QButtonGroup, QSlider, QStyledItemDelegate, QStyle, QListWidget, QListView, QComboBox, QCheckBox, QMenu, QSizePolicy, QProgressBar)
 
-from core.components.ui_roles import danger, hint, primary
+from core.components.ui_roles import danger, hint, primary, section
 from core.image_preview import ImagePreview, load_preview
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import start_worker, native_done
@@ -18,18 +18,18 @@ EN = {
     "strict": "Minor changes only",
     "strict_tip": "Enable stricter comparison and scan again if different illustrations are grouped together.",
     "scan": "Find sets",
-    "scan_tip": "Regroup without losing marks. Undo earlier decisions in Pickler.",
+    "scan_tip": "Group by composition and color. Animations use the first frame. Rescanning keeps your checkboxes.",
     "stop": "Stop",
     "stop_tip": "Stop the search without adding marks.",
-    "help": "Tick to mark. Click an image to enlarge it. Each mode keeps its marks across sets. Right-click for one image or a whole set.",
+    "help": "Choose a mode and tick the boxes. Click an image to enlarge it. Right-click to act on the set.",
     "back": "Previous",
-    "back_tip": "Return to the previous set without losing marks.",
+    "back_tip": "Return to the previous set. Each mode keeps its marks.",
     "next": "Next",
-    "next_tip": "Leave this set unchanged and review the next one.",
+    "next_tip": "Go to the next set without losing your marks here.",
     "picker_tip": "Jump to a set by its first image.",
     "undo": "Undo batch",
-    "undo_tip": "Restore all files from the last decision in this scan.",
-    "intro": "Find variations of a composition. Ungrouped files stay in Pickler. Only the first animation frame is compared.",
+    "undo_tip": "Undo the latest batch in this search. Back in the viewer, use Ctrl+Z to undo one mark at a time.",
+    "intro": "Archives are excluded. Animations use the first frame.",
     "confirm": "Confirm marks",
     "confirm_tip": "Confirm only the displayed action and files.",
     "cancel": "Cancel",
@@ -44,8 +44,8 @@ EN = {
     "summary": "Found {n} sets · {total} variants · {skipped} skipped",
     "group": "Set {n} · {size} images · {name}",
     "empty": "No sets left to review. Review pending marks in Pickler.",
-    "loading": "Checking set thumbnails…",
-    "review": "Checkboxes keep your selections. Only confirmed decisions take effect on applying or closing Pickler.",
+    "loading": "Loading and checking thumbnails…",
+    "review": "Each mode remembers its checkboxes. Only confirmed actions run when you apply or close Pickler.",
     "failed_preview": "Large preview unavailable.",
     "one": "{mode} this image",
     "one_tip": "Prepare only the clicked image, ignoring other selections.",
@@ -59,15 +59,15 @@ EN = {
     "move": "Move",
     "discard": "Delete",
     "protect_tip": "Protect immediately in this loaded set. Click the green checkbox again to unlock.",
-    "move_tip": "Move to Pickler's destination or to picked next to the source.",
-    "discard_tip": "Move to discarded when applying or closing Pickler. No permanent deletion.",
+    "move_tip": "Yellow prepares a move. Confirm the batch to move it to Pickler's destination when applying or closing.",
+    "discard_tip": "Red prepares a recoverable discard. Applying or closing Pickler moves confirmed files to discarded.",
     "size": "Thumbnails",
     "size_tip": "Resize thumbnails without cropping.",
     "preview": "Large preview",
     "preview_tip": "Hide the side preview to expand the grid.",
-    "apply_mode": "{mode} marked ({n})",
+    "apply_mode": "{mode} marked ({n})…",
     "apply_mode_tip": "Prepare this mode's marks across all sets. Check the destination before confirming.",
-    "clear_mode": "Clear mode",
+    "clear_mode": "Clear marks…",
     "clear_mode_tip": "Clear only this mode across all sets. Confirmed decisions stay pending.",
     "clear_question": "Clear all {n} marks for “{mode}” across sets?",
     "protected": "Protected image. Unlock it in Similar sets before moving or discarding it.",
@@ -75,8 +75,13 @@ EN = {
     "nothing": "These images have other marks. Nothing was changed.",
     "ready_marks": "{mode} · {n} images · Destination when applying or closing Pickler: {dest} Confirm?",
     "destination": "{name} folder beside each source",
-    "protect_status": "Green marks protect this set until cleared or another set is loaded.",
-    "marked_hint": "{mode} · {name}"
+    "protect_status": "Green protects immediately. Uncheck to unlock. Protection lasts until you load another set.",
+    "marked_hint": "{name} · {mode}. To clear this mark, choose that mode and uncheck the box.",
+    "start_title": "Find variations of the same illustration",
+    "start_help": "Click Find sets to compare the loaded images. If different illustrations appear together, enable Minor changes only and search again.",
+    "start_safe": "Searching does not move files. Images without variants remain in the viewer.",
+    "tile_tip": "{name} · Click the image to preview it. Tick the box to mark it in the active mode.",
+    "clear_confirm": "Yes, clear marks"
 }
 
 
@@ -208,8 +213,10 @@ class VariantDialog(QDialog):
         top.addWidget(self.summary, 1)
         self.stop = self.button(top, "stop", self.cancel)
         self.stop.hide()
-        tools = QHBoxLayout()
-        layout.addLayout(tools)
+        self.toolbar = QWidget()
+        layout.addWidget(self.toolbar)
+        tools = QHBoxLayout(self.toolbar)
+        tools.setContentsMargins(0,0,0,0)
         self.buttons = {}
         self.modes = QButtonGroup(self)
         for key in MODES:
@@ -221,8 +228,6 @@ class VariantDialog(QDialog):
             swatch.fill(self.mode_color(key))
             button.setIcon(QIcon(swatch))
         self.buttons[self.mode].setChecked(True)
-        self.prepare = self.button(tools,"apply_mode",self.prepare_mode)
-        self.clear_mode = self.button(tools,"clear_mode",self.request_clear)
         tools.addStretch()
         tools.addWidget(QLabel(self.t("size")))
         self.zoom = QSlider(Qt.Horizontal)
@@ -235,9 +240,12 @@ class VariantDialog(QDialog):
         self.large.setChecked(True)
         self.large.setToolTip(self.t("preview_tip"))
         tools.addWidget(self.large)
-        layout.addWidget(hint(self.t("help")))
-        nav = QHBoxLayout()
-        layout.addLayout(nav)
+        self.tip = hint(self.t("help"))
+        layout.addWidget(self.tip)
+        self.navigation = QWidget()
+        layout.addWidget(self.navigation)
+        nav = QHBoxLayout(self.navigation)
+        nav.setContentsMargins(0,0,0,0)
         self.back = self.button(nav, "back", lambda: self.change(-1))
         self.picker = QComboBox()
         self.picker.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -250,6 +258,18 @@ class VariantDialog(QDialog):
         self.undo = self.button(nav, "undo", self.restore)
         body = QHBoxLayout()
         layout.addLayout(body, 1)
+        self.welcome = QWidget()
+        welcome = QVBoxLayout(self.welcome)
+        welcome.addStretch()
+        for key in ("start_title","start_help","start_safe"):
+            label = section(self.t(key)) if key=="start_title" else QLabel(self.t(key))
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignCenter)
+            label.setFixedWidth(480)
+            label.setMinimumHeight(label.heightForWidth(480)+3)
+            welcome.addWidget(label,0,Qt.AlignHCenter)
+        welcome.addStretch()
+        body.addWidget(self.welcome,1)
         self.hits = Tiles(self)
         self.hits.setViewMode(QListView.IconMode)
         self.hits.setMovement(QListView.Static)
@@ -276,6 +296,8 @@ class VariantDialog(QDialog):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
         bottom.addWidget(self.status, 1)
+        self.clear_mode = self.button(bottom,"clear_mode",self.request_clear)
+        self.prepare = self.button(bottom,"apply_mode",self.prepare_mode)
         self.confirm = self.button(bottom, "confirm", self.commit_marks)
         danger(self.confirm)
         self.cancel_mark = self.button(bottom, "cancel", self.clear_pending)
@@ -328,7 +350,7 @@ class VariantDialog(QDialog):
             mode = self.mode
         tile.setData(Qt.UserRole,mode)
         tile.setCheckState(Qt.Checked if mode==self.mode else Qt.Unchecked)
-        tile.setToolTip(str(v.path) if not mode else self.t("marked_hint").format(mode=self.t(mode),name=v.path))
+        tile.setToolTip(self.t("tile_tip").format(name=v.path) if not mode else self.t("marked_hint").format(mode=self.t(mode),name=v.path))
 
     def toggle(self,i):
         if not self.ready or self.job or self.pending:
@@ -380,8 +402,19 @@ class VariantDialog(QDialog):
             border = self.mode_color(mode).name()
             button.setStyleSheet(f"QPushButton:checked {{border: 3px solid {border};}}")
         n = counts[self.mode]
+        results = bool(self.groups)
+        self.welcome.setVisible(not results)
+        self.toolbar.setVisible(results or bool(self.marks))
+        self.navigation.setVisible(results or bool(self.history))
+        self.tip.setVisible(results)
+        self.hits.setVisible(results)
+        self.image.setVisible(results and self.large.isChecked())
+        self.undo.setVisible(bool(self.history))
+        self.clear_mode.setVisible(bool(n) and not self.pending)
         self.clear_mode.setEnabled(idle and bool(n))
-        self.prepare.setVisible(self.mode!="protect")
+        self.prepare.setVisible(self.mode!="protect" and bool(n) and not self.pending)
+        self.return_button.setVisible(not self.pending)
+        self.confirm.setText(self.t("clear_confirm" if self.clearing else "confirm"))
         self.prepare.setEnabled(idle and bool(n))
         self.prepare.setText(self.t("apply_mode").format(mode=self.t(self.mode),n=n))
         selected = sum(self.hits.item(i).checkState()==Qt.Checked for i in range(self.hits.count()))
@@ -489,11 +522,11 @@ class VariantDialog(QDialog):
             tile.setToolTip(str(item.path))
         self.ready = True
         self.sync_tiles()
-        self.status.setText(self.t("review"))
+        self.status.setText(self.t("protect_status" if self.mode=="protect" else self.mode+"_tip"))
         self.show_member(0)
 
     def toggle_preview(self, visible):
-        self.image.setVisible(visible)
+        self.image.setVisible(visible and bool(self.groups))
         if visible and self.ready:
             self.show_member(max(0,self.hits.currentRow()))
 

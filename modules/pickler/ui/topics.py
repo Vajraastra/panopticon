@@ -150,6 +150,7 @@ class TopicDialog(QDialog):
         layout = QVBoxLayout(self)
         controls = QHBoxLayout()
         layout.addLayout(controls)
+        controls.addWidget(section(self.t("filter_label","Filter")))
         self.kind = QComboBox()
         self.kind.addItems([self.t("theme_kind","Topic"), self.t("character_kind","Character")])
         self.kind.setToolTip(self.t("kind_tip","Choose a type for a new filter. Character profiles use names or examples from different artists."))
@@ -161,6 +162,9 @@ class TopicDialog(QDialog):
         self.topics.setToolTip(self.t("choose_a_saved_filter_or_create","Choose a saved filter or create one"))
         self.new_filter = self.button(controls, self.t("new_filter", "+ New filter"),
             self.t("new_tip", "Start with empty fields. Unsaved edits will be cleared."), self.start_filter)
+        self.edit = self.button(controls,self.t("edit","Edit filter"),
+            self.t("edit_tip","Show or hide the filter settings."),self.enable)
+        self.edit.setCheckable(True)
         self.name = QLineEdit()
         self.name.setMaxLength(80)
         self.name.setPlaceholderText(self.t("topic_name",'Topic name'))
@@ -168,12 +172,18 @@ class TopicDialog(QDialog):
         self.note.setPlaceholderText(self.t("notes_and_exceptions_for_your_reference",'Notes and exceptions (for your reference)'))
         for w, tip in [(self.name,self.t("name_tip","Use a unique name for this filter")),
                        (self.note,self.t("notes_are_not_interpreted_by_the",'Notes are not interpreted by the model'))]:
-            controls.addWidget(w, 1)
+            if w is self.name:
+                controls.addWidget(w,1)
             w.setToolTip(tip)
+        self.editor = QWidget()
+        layout.addWidget(self.editor)
+        editor = QVBoxLayout(self.editor)
+        editor.setContentsMargins(0,0,0,0)
         line = QHBoxLayout()
-        layout.addLayout(line)
+        editor.addLayout(line)
         self.options = QComboBox()
         self.options.setEditable(True)
+        self.options.lineEdit().setPlaceholderText(self.t("find","Find tag…"))
         self.options.setInsertPolicy(QComboBox.NoInsert)
         self.options.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.options.setMinimumContentsLength(16)
@@ -191,20 +201,19 @@ class TopicDialog(QDialog):
         self.cut.setRange(0,100)
         self.cut.setPrefix(self.t("minimum_score",'Minimum score  '))
         self.cut.setToolTip(self.t("lower_for_more_results_this_is",'Lower for more results. This is not a probability.'))
-        line.addWidget(self.cut)
+        controls.addWidget(self.cut)
         self.example = QCheckBox(self.t("use_current_image_as_a_positive",'Use current image as a positive example'))
         self.example.setToolTip(self.t("saves_an_example_for_this_topic",'Saves an example for this topic when scanning'))
         filters = QHBoxLayout()
-        layout.addLayout(filters)
+        editor.addLayout(filters)
+        filters.addWidget(self.note,1)
         filters.addWidget(self.example)
         self.previous = QCheckBox(self.t("previous","Review saved examples"))
         self.previous.setToolTip(self.t("previous_tip","Show prior votes in this set to correct them. Ignores the minimum score."))
-        filters.addWidget(self.previous)
-        self.describe = self.button(filters,self.t("describe","Describe…"),
+        self.describe = self.button(line,self.t("from_text","Describe in words…"),
             self.t("describe_tip","Ask the local language model for editable tags. No images are sent."),self.describe_filter)
         self.library = QCheckBox(self.t("library","Entire library"))
         self.library.setToolTip(self.t("library_tip","Search indexed images across folders. Votes only, no discard marks."))
-        filters.addWidget(self.library)
         self.library.toggled.connect(self.change_scope)
         self.kind.currentIndexChanged.connect(self.change_kind)
         self.previous.toggled.connect(self.clear_hits)
@@ -217,12 +226,14 @@ class TopicDialog(QDialog):
         self.change_scope(False)
         self.scope.setToolTip(self.t("scope_tip","Repeatable sample of the loaded set. Saved examples remain available across sets."))
         self.scope.currentIndexChanged.connect(self.clear_hits)
+        scope.addWidget(section(self.t("range_label","Scan")))
+        scope.addWidget(self.library)
         scope.addWidget(self.scope)
+        scope.addWidget(self.previous)
         self.safe = QCheckBox(self.t("safe","Practice · no discard marks"))
         self.safe.setChecked(True)
         self.safe.setToolTip(self.t("safe_tip","Save feedback only. Existing Pickler marks are unaffected."))
         self.safe.toggled.connect(self.enable)
-        scope.addWidget(self.safe)
         self.report = self.button(scope,self.t("report","Scan details"),self.t("report_tip","Show omitted files and animation frame coverage"),self.show_report)
         self.report.setEnabled(False)
         self.bar = QProgressBar()
@@ -236,6 +247,20 @@ class TopicDialog(QDialog):
         self.forward = self.button(scope,"›",self.t("forward","Next page"),lambda:self.change_page(1))
         body = QHBoxLayout()
         layout.addLayout(body,1)
+        self.welcome = QWidget()
+        welcome = QVBoxLayout(self.welcome)
+        welcome.addStretch()
+        self.intro_title = section("")
+        self.intro_help = QLabel()
+        self.intro_next = QLabel()
+        self.intro_safe = hint(self.t("how_safe","Reviewing matches does not move files."))
+        for label in (self.intro_title,self.intro_help,self.intro_next,self.intro_safe):
+            label.setFixedWidth(460)
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignCenter)
+            welcome.addWidget(label,0,Qt.AlignHCenter)
+        welcome.addStretch()
+        body.addWidget(self.welcome,1)
         self.hits = QListWidget()
         self.hits.setToolTip(self.t("select_a_candidate_to_verify_it",'Select a candidate to verify it'))
         self.hits.currentRowChanged.connect(self.select)
@@ -262,7 +287,8 @@ class TopicDialog(QDialog):
         layout.addLayout(actions)
         self.save_filter = self.button(actions, self.t("save_only", "Save filter"),
             self.t("save_tip", "Save the filter without scanning the set"), lambda: self.scan(True))
-        actions.addWidget(QLabel(parent.tr("tool.pickler.sets.size","Thumbnails")))
+        self.zoom_label = QLabel(parent.tr("tool.pickler.sets.size","Thumbnails"))
+        actions.addWidget(self.zoom_label)
         self.zoom = QSlider(Qt.Horizontal)
         self.zoom.setRange(140,440)
         self.zoom.setValue(240)
@@ -306,6 +332,11 @@ class TopicDialog(QDialog):
         scroll.setFixedWidth(264)
         panel = QWidget()
         guide = QVBoxLayout(panel)
+        guide.addWidget(section(self.t("controls","Decisions")))
+        guide.addWidget(self.safe)
+        self.mode_hint = hint("")
+        guide.addWidget(self.mode_hint)
+        guide.addSpacing(6)
         self.character_title = section(self.t("character_tools","Character search"))
         guide.addWidget(self.character_title)
         self.block = QCheckBox(self.t("block","Ignore in other searches"))
@@ -356,8 +387,6 @@ class TopicDialog(QDialog):
         self.discard_only = self.menu.addAction(self.t("discard_only","Mark discard without voting"))
         self.discard_only.setToolTip(self.t("discard_only_tip","Stage this file in Pickler without changing the character profile."))
         self.discard_only.triggered.connect(lambda: self.apply_choice(lambda: self.vote(None,True)))
-        self.mode_hint = hint("")
-        guide.addWidget(self.mode_hint)
         guide.addStretch()
         scroll.setWidget(panel)
         body.addWidget(scroll)
@@ -470,6 +499,29 @@ class TopicDialog(QDialog):
             w.setEnabled(free)
         creating = self.topics.currentIndex() <= 0
         character = bool(self.kind.currentIndex())
+        showing = bool(self.rows)
+        self.welcome.setVisible(not showing)
+        for w in (self.hits,self.image,self.zoom_label,self.zoom):
+            w.setVisible(showing)
+        if not showing:
+            scanning = self.job and self.callback==self.results
+            finished = hasattr(self,"seconds")
+            title = (self.t("how_scan","Looking for matches…") if scanning else
+                     self.t("how_done","No images left to review") if finished else
+                     self.t("first","What are you looking for?"))
+            self.intro_title.setText(title.upper())
+            if finished:
+                self.intro_help.setText(self.t("no_examples","No saved examples.") if self.previous.isChecked()
+                    else self.t("no_results","No matches. Lower the score or edit the filter."))
+            else:
+                self.intro_help.setText(self.t("how","Choose Topic or Character.") if creating else
+                    self.t("how_saved","Choose a saved filter and a search scope."))
+            self.intro_help.setVisible(not scanning)
+            self.intro_next.setText(self.t("how_next","Name the filter and describe it.") if creating else
+                self.t("why_score","Lower the minimum to see more images."))
+            self.intro_next.setVisible(not scanning and not finished and not self.previous.isChecked())
+            for label in (self.intro_title,self.intro_help,self.intro_next,self.intro_safe):
+                label.setMinimumHeight(label.heightForWidth(460)+3)
         for widget in (self.character_title, self.block, self.condition, self.curate, self.character_help):
             widget.setVisible(character)
         locked = bool(self.reviewed and self.parent().variant_locked(Path(self.reviewed["path"])))
@@ -479,6 +531,9 @@ class TopicDialog(QDialog):
         self.block.setEnabled(free and not creating)
         self.block.setChecked(not creating and self.topics.currentText() in self.engine.blocked)
         searching = free and not self.previous.isChecked()
+        self.condition.setVisible(character and self.condition.count()>1 and not self.previous.isChecked())
+        self.curate.setVisible(character and bool(self.rows) and not self.previous.isChecked())
+        self.block.setVisible(character and not creating)
         self.condition.setEnabled(searching and self.condition.count() > 1)
         self.curate.setEnabled(searching and bool(self.rows))
         ignored = sorted(self.engine.blocked - {self.topics.currentText()})
@@ -487,7 +542,23 @@ class TopicDialog(QDialog):
         self.kind.setEnabled(free and creating)
         self.library.setEnabled(free and (bool(self.paths) or not self.library.isChecked()) and self.parent()._service is not None)
         self.safe.setEnabled(free and not self.library.isChecked())
+        self.new_filter.setVisible(not creating)
         self.new_filter.setEnabled(free and not creating)
+        self.edit.setVisible(not creating)
+        self.edit.setEnabled(free)
+        self.edit.setText(self.t("hide_edit","Hide editor") if self.edit.isChecked() else self.t("edit","Edit filter"))
+        self.editor.setVisible(creating or self.edit.isChecked())
+        self.topics.setVisible(self.topics.count()>1)
+        self.example.setVisible(bool(self.seed) and not self.previous.isChecked())
+        self.previous.setVisible(not creating)
+        self.library.setVisible(self.parent()._service is not None)
+        self.safe.setVisible(not self.library.isChecked())
+        self.scope.setVisible(not self.previous.isChecked())
+        self.cut.setVisible(not self.previous.isChecked())
+        self.stop.setVisible(bool(self.job and self.callback==self.results))
+        self.report.setVisible(bool(self.engine.issues or self.engine.samples))
+        for w in (self.position,self.forward,self.back):
+            w.setVisible(len(self.rows)>PAGE)
         self.name.setVisible(creating)
         self.save_filter.setVisible(creating)
         self.previous.setEnabled(free and not creating)
@@ -527,6 +598,7 @@ class TopicDialog(QDialog):
         self.status.setText(self.t("choose_tags_or_use_an_example",'Choose tags or use an example. Only general WD tags contribute to similarity.'))
 
     def choose(self):
+        self.edit.setChecked(False)
         self.condition.setCurrentIndex(0)
         self.previous.setChecked(False)
         self.options.setCurrentIndex(-1)
@@ -540,7 +612,7 @@ class TopicDialog(QDialog):
         self.cut.setValue(cut)
         self.example.setChecked(False)
         if name:
-            self.status.clear()
+            self.status.setText(self.t("saved_help","Select the scope and choose Save and scan."))
         else:
             self.status.setText(self.t("choose_tags_or_use_an_example","Name the filter and add tags or a positive example."))
 
@@ -569,6 +641,7 @@ class TopicDialog(QDialog):
         self.tags.clear()
         self.options.clear()
         self.names = self.engine.characters if character else self.general_names
+        self.options.lineEdit().setPlaceholderText(self.t("find_character","Find character…") if character else self.t("find","Find tag…"))
         self.options.addItems(sorted(self.names))
         self.options.setCurrentIndex(-1)
         self.options.clearEditText()
@@ -698,6 +771,7 @@ class TopicDialog(QDialog):
         self.topics.setCurrentIndex(i)
         self.topics.blockSignals(False)
         self.example.setChecked(False)
+        self.edit.setChecked(result=="seed")
         if result is None:
             self.status.setText(self.t("stopped_scan_again_to_reuse_saved",'Stopped. Scan again to reuse saved work.'))
             return

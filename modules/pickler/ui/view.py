@@ -69,6 +69,7 @@ class _ScaledLabel(QLabel):
         super().__init__(parent)
         self._source: QPixmap | None = None
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setWordWrap(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def set_source(self, pixmap: QPixmap | None) -> None:
@@ -77,7 +78,8 @@ class _ScaledLabel(QLabel):
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._refresh()
+        if self._source is not None:
+            self._refresh()
 
     def _refresh(self) -> None:
         if self._source is None or self._source.isNull():
@@ -289,7 +291,7 @@ class PicklerView(StandardToolLayout):
         panel = QWidget()
         lay = QVBoxLayout(panel)
         lay.setContentsMargins(15, 15, 15, 15)
-        lay.setSpacing(10)
+        lay.setSpacing(8)
 
         # Entrada: abrir carpeta + recientes
         lay.addWidget(self._section_label(self.tr("pickler.input", "INPUT")))
@@ -298,7 +300,21 @@ class PicklerView(StandardToolLayout):
             "pickler.open_folder_tip",
             "Choose a folder to review. Apply or undo pending decisions before switching sets."))
         self._btn_open.clicked.connect(self._browse)
-        lay.addWidget(self._btn_open)
+        source = QHBoxLayout()
+        source.addWidget(self._btn_open,1)
+        lay.addLayout(source)
+        self._recent_label = QPushButton(self.tr("pickler.recent","Recent"))
+        self._recent_label.setToolTip(self.tr("tool.pickler.recent_tip","Show recent folders. Double-click to open."))
+        self._recent_label.setCheckable(True)
+        source.addWidget(self._recent_label)
+        self._recent_list = QListWidget()
+        self._recent_list.setMaximumHeight(114)
+        self._recent_list.setToolTip(self._recent_label.toolTip())
+        self._recent_list.itemActivated.connect(self._on_recent_activated)
+        self._recent_list.itemDoubleClicked.connect(self._on_recent_activated)
+        self._recent_label.toggled.connect(self._recent_list.setVisible)
+        lay.addWidget(self._recent_list)
+        lay.addWidget(section(self.tr("tool.pickler.organize","Search and group")))
         self._topic_dialog = None
         self._btn_topics = QPushButton(self.tr("tool.pickler.topic.visual_topics", "Visual topics"))
         self._btn_topics.setToolTip(self.tr("tool.pickler.topic.open_help", "Rank the loaded images using saved topics or examples."))
@@ -310,19 +326,7 @@ class PicklerView(StandardToolLayout):
         self._btn_sets.clicked.connect(self.open_sets)
         lay.addWidget(self._btn_sets)
 
-        self._recent_label = self._section_label(self.tr("pickler.recent", "Recent"))
-        lay.addWidget(self._recent_label)
-        self._recent_list = QListWidget()
-        self._recent_list.setMaximumHeight(150)
-        self._recent_list.itemActivated.connect(self._on_recent_activated)
-        self._recent_list.itemDoubleClicked.connect(self._on_recent_activated)
-        lay.addWidget(self._recent_list)
-
-        lay.addSpacing(6)
         lay.addWidget(self._divider())
-
-        # Acción del botón principal
-        lay.addWidget(self._section_label(self.tr("pickler.settings", "SETTINGS")))
         lay.addWidget(self._section_label(self.tr('tool.pickler.action_choice', 'Action to mark')))
         row = QHBoxLayout()
         self._rb_move = QRadioButton(self.tr('pickler.move', 'Move'))
@@ -375,24 +379,27 @@ class PicklerView(StandardToolLayout):
             "Undo the newest pending mark immediately. After applying, undo restores a verified "
             "move or removes an unchanged copy. Loading another set clears the history."))
         self._btn_undo.clicked.connect(self._undo)
-        lay.addWidget(self._btn_undo)
-        self._btn_open_dest = QPushButton(self.tr("pickler.open_dest", "Open destination"))
+        more = QPushButton(self.tr("tool.pickler.more","Folders and recovery"))
+        more.setToolTip(self.tr("tool.pickler.more_tip","Open output folders or review interrupted transfers."))
+        menu = QMenu(more)
+        menu.setToolTipsVisible(True)
+        more.setMenu(menu)
+        lay.addWidget(more)
+        self._btn_open_dest = menu.addAction(self.tr("pickler.open_dest", "Open destination"))
         self._btn_open_dest.setToolTip(self.tr(
             "pickler.open_dest_tip",
             "Opens the folder where the images you keep are saved."))
-        self._btn_open_dest.clicked.connect(self._open_dest)
-        lay.addWidget(self._btn_open_dest)
-        self._btn_open_disc = QPushButton(self.tr("pickler.open_discarded", "Open discarded"))
+        self._btn_open_dest.triggered.connect(self._open_dest)
+        self._btn_open_disc = menu.addAction(self.tr("pickler.open_discarded", "Open discarded"))
         self._btn_open_disc.setToolTip(self.tr(
             "pickler.open_discarded_tip",
             "Opens the source's «discarded» folder, where the discarded images are. They "
             "are still there: nothing was really deleted."))
-        self._btn_open_disc.clicked.connect(self._open_discarded)
-        lay.addWidget(self._btn_open_disc)
-        self._btn_recovery = QPushButton(self.tr("pickler.recovery", "Review interrupted transfers…"))
+        self._btn_open_disc.triggered.connect(self._open_discarded)
+        menu.addSeparator()
+        self._btn_recovery = menu.addAction(self.tr("pickler.recovery", "Review interrupted transfers…"))
         self._btn_recovery.setToolTip(self.tr("pickler.recovery_tip", "Restore the source of a pending transfer, keeping its current curation. Verified copy undo can resume; confirmed transfers are retained."))
-        self._btn_recovery.clicked.connect(self._review_transfers)
-        lay.addWidget(self._btn_recovery)
+        self._btn_recovery.triggered.connect(self._review_transfers)
 
         self._update_dest_label()
         self._update_counters()
@@ -424,6 +431,7 @@ class PicklerView(StandardToolLayout):
         self._apply_bar.hide()
         lay.addWidget(self._btn_primary)
         lay.addWidget(self._btn_skip)
+        lay.addWidget(self._btn_undo)
         lay.addStretch(1)
         lay.addWidget(self._apply_bar, 1)
         lay.addWidget(self._btn_apply)
@@ -522,7 +530,7 @@ class PicklerView(StandardToolLayout):
             item.setData(Qt.ItemDataRole.UserRole,str(path)); item.setToolTip(str(path))
             self._recent_list.addItem(item)
         has=self._recent_list.count()>0
-        self._recent_label.setVisible(has); self._recent_list.setVisible(has)
+        self._recent_label.setVisible(has); self._recent_list.setVisible(has and self._recent_label.isChecked())
 
     def _save_recent(self, folder: Path) -> None:
         recent = self._settings.value("recent_folders", []) or []
@@ -824,7 +832,7 @@ class PicklerView(StandardToolLayout):
             self._lbl_keyboard_state.setText('')
             self._canvas.img.set_source(None)
             text = (self.tr('tool.pickler.marking_done', 'Apply the pending decisions to finish.')
-                    if self._staged else self.tr('pickler.no_images', 'No images in this folder'))
+                    if self._staged else self.tr('pickler.no_images', 'No images in this folder') if self._set_folder else self.tr('tool.pickler.start','Open a folder or search your library in Visual topics.'))
             self._canvas.img.setText(text)
             self._canvas.lbl_position.setText('')
             self._details.clear(PLACEHOLDER)
@@ -926,8 +934,7 @@ class PicklerView(StandardToolLayout):
     def _update_counters(self) -> None:
         kept = self.tr("pickler.kept", "Kept")
         disc = self.tr("pickler.deleted", "Discarded")
-        self._lbl_counters.setText(
-            f"✓ {kept}: {self._kept}    🗑 {disc}: {self._discarded}")
+        self._lbl_counters.setText(f"{kept} · {self._kept}      {disc} · {self._discarded}")
         self._lbl_pending.setText(self.tr('tool.pickler.pending_counts',
             'Pending · Move {move} · Copy {copy} · Discard {discard}').format(**self._pending_counts))
         if hasattr(self, '_btn_undo'):

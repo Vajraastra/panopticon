@@ -57,8 +57,11 @@ if __name__=="__main__":
         view._images=paths.copy()
         dialog=VariantDialog(view,tuple(paths))
         dialog.show()
+        assert dialog.welcome.isVisible() and dialog.toolbar.isHidden() and dialog.navigation.isHidden()
         dialog.scan.click()
         wait()
+        assert not dialog.welcome.isVisible() and dialog.toolbar.isVisible() and dialog.navigation.isVisible()
+        assert dialog.clear_mode.isHidden() and dialog.prepare.isHidden()
         assert dialog.ready and len(dialog.groups)==2 and dialog.hits.count()==3
         from PySide6.QtTest import QTest
         from PySide6.QtCore import Qt, QPoint
