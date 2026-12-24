@@ -34,7 +34,7 @@ from core.components.image_details import LOADING, PLACEHOLDER, ImageDetails, fo
 from core.components.standard_layout import StandardToolLayout
 from core.components.ui_roles import hint, primary, section, set_role
 from core.file_kinds import ANIMATED, ARCHIVE, category, file_kind, format_size
-from core.paths import CachePaths
+from core.paths import CachePaths, ProjectPaths
 from core.image_preview import ImagePreview, load_archive_preview, load_preview, _identity as preview_identity
 from core.metadata.bundle import MetadataBundle
 from core.native_threads import native_done, start_worker
@@ -216,6 +216,8 @@ class PicklerView(StandardToolLayout):
         self._kept = 0
         self._discarded = 0
         self._undo_stack: list[dict] = []
+        self._variant_state = {}
+        self._review_path = self.context.get("pickler_sessions_path") or ProjectPaths.root()/"data"/"pickler_sessions.db"
         self._variant_marks = {}
         self._staged: list[dict] = []
         self._pending_counts = dict(move=0, copy=0, discard=0)
@@ -303,6 +305,21 @@ class PicklerView(StandardToolLayout):
         source = QHBoxLayout()
         source.addWidget(self._btn_open,1)
         lay.addLayout(source)
+        self._sessions = QPushButton(self.session_text("sessions"))
+        self._sessions.setToolTip(self.session_text("sessions_tip"))
+        session_menu = QMenu(self._sessions)
+        session_menu.setToolTipsVisible(True)
+        self._sessions.setMenu(session_menu)
+        self._save_review = session_menu.addAction(self.session_text("save"))
+        self._save_review.setToolTip(self.session_text("save_tip"))
+        self._save_review.triggered.connect(lambda: self._start_job("save_review",(self._review_path,self.review_snapshot())))
+        self._list_reviews = session_menu.addAction(self.session_text("resume"))
+        self._list_reviews.setToolTip(self.session_text("resume_tip"))
+        self._list_reviews.triggered.connect(lambda: self._start_job("list_reviews",(self._review_path,)))
+        lay.addWidget(self._sessions)
+        self._session_notice = hint("")
+        self._session_notice.hide()
+        lay.addWidget(self._session_notice)
         self._recent_label = QPushButton(self.tr("pickler.recent","Recent"))
         self._recent_label.setToolTip(self.tr("tool.pickler.recent_tip","Show recent folders. Double-click to open."))
         self._recent_label.setCheckable(True)
@@ -739,6 +756,77 @@ class PicklerView(StandardToolLayout):
                 self._event_bus.publish('library_changed', folder)
 
     # ── Menú contextual (acción primaria error-proof) ─────────────────
+    def session_text(self,key):
+        defaults = {
+          "sessions": "Sessions",
+          "sessions_tip": "Save your review position or open a saved session. Images are not copied.",
+          "save": "Save session",
+          "save_tip": "Save position, sets and draft checkboxes. Confirmed actions remain pending and run on apply or close.",
+          "resume": "Resume session…",
+          "resume_tip": "Choose a review. Images and captions are checked before restoring marks.",
+          "saved": "Session saved · {time}",
+          "pending": "{n} confirmed actions are not in this session. Applying or closing Pickler will run them.",
+          "empty": "No saved sessions. Use Save session when you need a break.",
+          "missing": "No unchanged files remain. The current review was kept.",
+          "choose": "Choose a session. Resuming replaces the current selection and undo history. Save any marks you want to keep first. No file operations will run.",
+          "row": "{time}    {name}    ·    {n} files    ·    {m} marks",
+          "open": "Resume",
+          "cancel": "Cancel",
+          "cancel_tip": "Keep your current review without loading another session.",
+          "restored": "Session restored · {n} files · {m} marks · {skipped} changed or missing. Open Similar sets to continue reviewing variants.",
+          "live": "Saved checkboxes do not move files. Confirmed actions run on apply or close.",
+          "restore_tip": "Saved review restored. Check the destination before confirming moves."
+}
+        return self.tr("tool.pickler.session."+key,defaults[key])
+
+    def review_snapshot(self):
+        return (tuple(self._images),self._index,self._set_folder,dict(self._variant_marks),dict(self._variant_state))
+
+    def show_saved(self, stamp):
+        text = self.session_text("saved").format(time=stamp)
+        if self._staged:
+            text += " " + self.session_text("pending").format(n=len(self._staged))
+        self._session_notice.setText(text)
+        self._session_notice.show()
+        return text
+
+    def select_review(self, rows):
+        if not rows:
+            self._session_notice.setText(self.session_text("empty"))
+            self._session_notice.show()
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self.session_text("sessions"))
+        dialog.resize(670,380)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(hint(self.session_text("choose")))
+        listing = QListWidget()
+        listing.setToolTip(self.session_text("resume_tip"))
+        for key,stamp,name,n,m in rows:
+            listing.addItem(self.session_text("row").format(time=stamp,name=name,n=n,m=m))
+        listing.setCurrentRow(0)
+        layout.addWidget(listing)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        buttons.addStretch()
+        cancel = QPushButton(self.session_text("cancel"))
+        cancel.setToolTip(self.session_text("cancel_tip"))
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        resume = primary(QPushButton(self.session_text("open")))
+        resume.setToolTip(self.session_text("resume_tip"))
+        resume.clicked.connect(dialog.accept)
+        buttons.addWidget(resume)
+        self._topic_dialog = dialog
+        self._dialogs.append(dialog)
+        try:
+            if dialog.exec() and listing.currentRow()>=0:
+                self._start_job("resume_review",(self._review_path,rows[listing.currentRow()][0]))
+        finally:
+            self._dialogs.remove(dialog)
+            self._topic_dialog = None
+            dialog.deleteLater()
+
     def open_sets(self):
         if self._closing or self._worker or self._apply_recovery or self._topic_dialog:
             return
@@ -1018,6 +1106,8 @@ class PicklerView(StandardToolLayout):
         for name in ('_btn_open','_recent_list','_btn_dest','_rb_move','_rb_copy','_rb_discard','_btn_recovery'):
             widget=getattr(self,name,None)
             if widget:widget.setEnabled(enabled)
+        self._sessions.setEnabled(enabled and self._apply_recovery is None)
+        self._save_review.setEnabled(enabled and bool(self._images))
         self._btn_sets.setEnabled(enabled and (len(self._images) > 1 or bool(self._variant_marks)) and self._apply_recovery is None)
         self._btn_topics.setEnabled(enabled and (bool(self._images) or self._service is not None) and self._apply_recovery is None)
         self._canvas.setEnabled(enabled)
@@ -1067,7 +1157,7 @@ class PicklerView(StandardToolLayout):
 
     def _start_job(self,kind,args):
         if self._closing or self._worker is not None:return
-        if kind in ('scan', 'images') and self._staged:
+        if kind in ('scan', 'images','list_reviews','resume_review') and self._staged:
             self._set_status(self.tr('tool.pickler.apply_before_load',
                 'Apply or undo pending decisions before opening another set.'))
             return
@@ -1207,18 +1297,35 @@ class PicklerView(StandardToolLayout):
         self._new_preview(); self._set_busy(False)
         if error is not None:
             self._refresh_view()
+            if kind=="resume_review" and str(error)=="empty_review":
+                self._session_notice.setText(self.session_text("missing"))
+                self._session_notice.show()
+                return
             if kind in ('transfer', 'undo') and error in ('path_identity_review_required', 'transfer_source_lookup_busy'):
                 path = job['args'][0]['current'] if kind == 'undo' else job['args'][0]
                 self._set_status(self._source_check_message(path, error))
             else:
                 self._set_status(self.tr('pickler.error_move','Error: {}').format(error))
             return
-        if kind in ('scan','images'):
+        if kind=="list_reviews":
+            self._refresh_view()
+            self.select_review(result)
+            return
+        if kind=="save_review":
+            self.show_saved(result)
+        if kind in ('scan','images','resume_review'):
+            self._session_notice.hide()
+            self._variant_state = result.get("variants",{})
             self.flush_library_changes()
             self._variant_marks.clear()
             self._images=result['images']; self._set_folder=result['folder']; self._custom_dest=None
             self._set_total_bytes=result.get('total_bytes')
-            self._index=0; self._undo_stack.clear(); self._kept=0; self._discarded=0; self._update_dest_label()
+            self._variant_marks.update(result.get("flags",{}))
+            if kind=="resume_review":
+                self._session_notice.setText(self.session_text("restored").format(
+                    n=len(self._images),m=len(self._variant_marks),skipped=result["skipped"]))
+                self._session_notice.show()
+            self._index=result.get("index",0); self._undo_stack.clear(); self._kept=0; self._discarded=0; self._update_dest_label()
         elif kind=='undo':
             previous=job['args'][0]; action=previous['request']['action']
             if action=='discard':self._discarded=max(0,self._discarded-1)

@@ -63,7 +63,15 @@ class PicklerWorker(QThread):
     def run(self):
         result = error = None
         try:
-            if self.kind == 'scan':
+            if self.kind in ("save_review","list_reviews","resume_review"):
+                from . import sessions
+                if self.kind=="save_review":
+                    result = sessions.save(*self.args,self._cancel_event.is_set)
+                elif self.kind=="list_reviews":
+                    result = sessions.entries(*self.args)
+                else:
+                    result = sessions.resume(*self.args,self._cancel_event)
+            elif self.kind == 'scan':
                 result = transfers.scan_folder(self.args[0],self._cancel_event,archives=True)
             elif self.kind == 'images':
                 result = transfers.load_images(self.args[0],self._cancel_event,archives=True)

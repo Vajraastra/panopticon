@@ -52,7 +52,7 @@ if __name__=="__main__":
         assert skipped==[broken]
         assert find_sets(paths,False,lambda:True,lambda *a:None) is None
         module=PicklerModule()
-        module.on_load({})
+        module.on_load({"pickler_sessions_path":root/"sessions.db"})
         view=module.get_view()
         view._images=paths.copy()
         dialog=VariantDialog(view,tuple(paths))
@@ -92,6 +92,49 @@ if __name__=="__main__":
         dialog.forward.click()
         wait()
         tick(1)
+        from modules.pickler.logic.sessions import entries, resume
+        from threading import Event
+        view._index=3
+        dialog.zoom.setValue(380)
+        dialog.show_member(1)
+        dialog.save_session.click()
+        wait()
+        key = entries(view._review_path)[0][0]
+        checkpoint = resume(view._review_path,key,Event())
+        assert checkpoint["index"]==3 and checkpoint["images"]==paths
+        assert checkpoint["flags"]==view._variant_marks and len(checkpoint["flags"])==4
+        assert checkpoint["variants"]["group"]==1 and checkpoint["variants"]["zoom"]==380
+        assert not view._staged
+        dialog.reject()
+        wait()
+        view._variant_state={}
+        view._variant_marks.clear()
+        from PySide6.QtCore import QTimer
+        def choose_last():
+            if view._topic_dialog is not None:
+                view._topic_dialog.accept()
+            elif view._worker:
+                QTimer.singleShot(20,choose_last)
+        QTimer.singleShot(20,choose_last)
+        view._list_reviews.trigger()
+        deadline=time.monotonic()+8
+        while view._worker:
+            app.processEvents()
+            time.sleep(.005)
+            assert time.monotonic()<deadline
+        assert view._index==3 and len(view._variant_marks)==4 and not view._staged
+        assert view._save_review.isEnabled()
+        view._save_review.trigger()
+        while view._worker:
+            app.processEvents()
+            time.sleep(.005)
+            assert time.monotonic()<deadline
+        assert len(entries(view._review_path))==2 and not view._staged
+        dialog=VariantDialog(view,tuple(view._images))
+        dialog.show()
+        wait()
+        assert dialog.mode=="discard" and dialog.picker.currentIndex()==1 and dialog.hits.currentRow()==1
+        assert dialog.hits.item(1).checkState()==Qt.Checked
         dialog.back.click()
         wait()
         assert dialog.hits.item(2).checkState()==Qt.Checked and len(dialog.marked())==2
@@ -152,6 +195,10 @@ if __name__=="__main__":
         wait()
         assert not view._staged and view._images==paths
         assert all(p.exists() for p in paths)
+        checkpoint=resume(view._review_path,key,Event())
+        assert checkpoint["skipped"]==1 and paths[1] not in checkpoint["flags"]
+        assert paths[1] not in checkpoint["images"] and checkpoint["index"]==2
+        print("OK: session save, reopen, group, position, flags, caption changes")
         dialog.reject()
         wait()
         view.shutdown()

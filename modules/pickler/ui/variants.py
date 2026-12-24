@@ -213,6 +213,11 @@ class VariantDialog(QDialog):
         top.addWidget(self.summary, 1)
         self.stop = self.button(top, "stop", self.cancel)
         self.stop.hide()
+        self.save_session = QPushButton(parent.session_text("save"))
+        self.save_session.setToolTip(parent.session_text("save_tip"))
+        self.save_session.setAutoDefault(False)
+        self.save_session.clicked.connect(self.save_review)
+        top.addWidget(self.save_session)
         self.toolbar = QWidget()
         layout.addWidget(self.toolbar)
         tools = QHBoxLayout(self.toolbar)
@@ -305,7 +310,42 @@ class VariantDialog(QDialog):
         self.preview = ImagePreview(lambda _: MetadataBundle(), self,
             loader=lambda path,meta,event: sampled_preview(path,meta,event,load_preview,{}))
         self.preview.result.connect(self.preview_ready)
+        self.restore_member = None
+        self.last_member = None
         self.update_controls()
+        state = parent._variant_state
+        if state:
+            self.strict.setChecked(state["strict"])
+            self.zoom.setValue(state["zoom"])
+            self.large.setChecked(state["large"])
+            self.switch(state["mode"])
+            self.restore_member = state.get("member")
+            pool = set(paths)
+            self.groups = [filtered for group in state["groups"]
+                           if (filtered:=[v for v in group if v.path in pool])]
+            self.summary.setText(parent.session_text("restore_tip"))
+            self.summary.setWordWrap(True)
+            self.rebuild(state["group"])
+
+    def remember(self):
+        if not self.groups and self.job and self.callback==self.found:
+            return
+        if not self.groups and not self.marks:
+            self.parent()._variant_state = {}
+            return
+        self.parent()._variant_state = dict(groups=[list(g) for g in self.groups],
+            group=max(0,self.picker.currentIndex()),member=self.last_member,
+            strict=self.strict.isChecked(),zoom=self.zoom.value(),large=self.large.isChecked(),mode=self.mode)
+
+    def save_review(self):
+        from ..logic.sessions import save
+        self.remember()
+        parent = self.parent()
+        snapshot = parent.review_snapshot()
+        path = parent._review_path
+        self.status.setText(parent.session_text("live"))
+        self.run(lambda job: save(path,snapshot,job.isInterruptionRequested),
+                 lambda stamp:self.status.setText(parent.show_saved(stamp)))
 
     def t(self,key):
         return self.parent().tr("tool.pickler.sets."+key, EN[key])
@@ -388,6 +428,7 @@ class VariantDialog(QDialog):
         i = self.picker.currentIndex()
         for w in (self.scan, self.strict):
             w.setEnabled(idle)
+        self.save_session.setEnabled(idle and bool(self.parent()._images))
         self.picker.setEnabled(idle and bool(self.groups))
         self.back.setEnabled(idle and i > 0)
         self.forward.setEnabled(idle and 0 <= i < len(self.groups)-1)
@@ -523,7 +564,12 @@ class VariantDialog(QDialog):
         self.ready = True
         self.sync_tiles()
         self.status.setText(self.t("protect_status" if self.mode=="protect" else self.mode+"_tip"))
-        self.show_member(0)
+        row = next((i for i,v in enumerate(self.group()) if str(v.path)==self.restore_member),0)
+        self.restore_member = None
+        self.hits.setCurrentRow(row)
+        self.hits.scrollToItem(self.hits.item(row))
+        if self.ticket is None:
+            self.show_member(row)
 
     def toggle_preview(self, visible):
         self.image.setVisible(visible and bool(self.groups))
@@ -542,6 +588,8 @@ class VariantDialog(QDialog):
         self.preview_source = None
         self.image.clear()
         self.ticket = None
+        if self.ready and i>=0:
+            self.last_member = str(self.group()[i].path)
         if self.ready and i >= 0 and self.large.isChecked():
             item = self.group()[i]
             self.image.setToolTip(str(item.path))
@@ -677,6 +725,7 @@ class VariantDialog(QDialog):
     def reject(self):
         if self.exiting:
             return
+        self.remember()
         self.exiting = True
         self.cancel()
         self.preview.close()
