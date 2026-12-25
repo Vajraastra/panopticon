@@ -1,6 +1,6 @@
 {
   "tool.pickler.topic.from_image_tip": "Open the editor with this image as a positive example.\nUncheck the reference before scanning if you only want to explore.",
-  "tool.pickler.topic.metrics_tip": "Precision · {tp} of {predicted} reviewed matches were correct.\nRecall · {tp} of {actual} actual cases reviewed were found.\nFinding 8 out of 10 actual cases gives 80% recall.\nA false positive is a wrong match. A false negative is a missed case.\nA dash means there are no cases to calculate that measure. Only labelled images count.",
+  "tool.pickler.topic.metrics_tip": "Precision · How much of what the filter accepts is correct. {tp} of {predicted} accepted images you reviewed were right.\nRecall · How many actual cases it finds. It found {tp} of {actual} among those reviewed. The percentage estimates the whole set, because each label also stands for images you did not see.\nThe 95% margin is in parentheses. “80% (65–90)” means the real value is probably between 65 and 90. More labels narrow it.\nA false positive is a wrong match. A false negative is a missed case.\nA dash means more labels are needed for that measure.",
   "tool.pickler.topic.test_cut_tip": "Try a cutoff on the same labels. Lowering 50 to 40 also includes scores from 40 up to but not including 50.\nThis does not train or save. Leave Evaluate and scan again to save the setting.",
   "tool.pickler.topic.miss_tip": "False negative · You marked Present but the score was below the cutoff.\nTry lowering it. If you mislabelled the image, right-click to correct it.",
   "tool.pickler.topic.false_alarm_tip": "False positive · You marked Absent but the score reached the cutoff.\nTry raising it. If you mislabelled the image, right-click to correct it.",
@@ -12,7 +12,7 @@
   "tool.pickler.topic.training_need": "Comparison needs {p} more positives and {n} more negatives with distinct features. Identical features with conflicting votes are excluded.",
   "tool.pickler.topic.audit_empty": "No independent labels. Try a larger sample or reopen to review skipped images.",
   "tool.pickler.topic.audit": "Evaluate",
-  "tool.pickler.topic.audit_tip": "Review without seeing scores, including below the cutoff.\nDuplicates and training examples are excluded. Labels are saved separately.\nUse Teach filter to change what the filter learns.",
+  "tool.pickler.topic.audit_tip": "Review without seeing scores, including below the cutoff.\nWith more than 120 images, up to 120 are chosen, mixing accepted and rejected ones, so uncommon topics can be measured too. Accepted images depend on the cutoff set when you enter.\nDuplicates and training examples are excluded. Labels are saved separately.\nUse Teach filter to change what the filter learns.",
   "tool.pickler.topic.audit_finish": "See results",
   "tool.pickler.topic.audit_finish_tip": "Show mistakes and calculate precision and recall from your labels.\nResults are partial until you finish. Hover over the summary for an explanation.",
   "tool.pickler.topic.audit_done": "Evaluation",

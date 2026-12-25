@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushB
 from core.visual_search import basic_tags, library_images, suggest_tags
 from core.visual_topics import TopicIndex, reduced_frame, evaluate
 from core.topic_classifier import MIN_CLASS
+from core.topic_evaluation import balanced, estimate
 from core.topic_discovery import discover
 from .discovery import DiscoveryDialog
 from core.image_preview import ImagePreview, _identity
@@ -952,12 +953,17 @@ class TopicDialog(QDialog):
         self.rows = []
         self.render_page()
         self.status.setText(self.t("audit_loading","Preparing blind review…"))
-        name, pool = self.active, self.pool
+        name, pool, cut = self.active, self.pool, self.cut.value()
+        def prepare(_):
+            rows, labels = self.engine.evaluation(name,pool)
+            sample, strata = balanced(rows,cut)
+            shown = {r[2] for r in sample}
+            return sample, strata, {k:v for k,v in labels.items() if k in shown}
         def loaded(result):
-            self.test_rows,self.test_labels = result
+            self.test_rows,self.test_strata,self.test_labels = result
             self.rows = [r for r in self.test_rows if r[2] not in self.test_labels]
             self.audit_status()
-        self.run_task(lambda _: self.engine.evaluation(name,pool),loaded)
+        self.run_task(prepare,loaded)
 
     def finish_audit(self):
         if self.audit.isChecked() and not self.job:
@@ -975,8 +981,8 @@ class TopicDialog(QDialog):
                 "Precision: {tp} of {predicted} matches were correct. Recall: {tp} of {actual} actual cases were found. A dash means no denominator.").format(
                     tp=stats["tp"], predicted=stats["tp"]+stats["fp"], actual=stats["tp"]+stats["fn"]))
             self.cut.setToolTip(self.t("test_cut_tip","Try a different cutoff on the same scores. This does not save or train the filter."))
-            for key in ("precision","recall"):
-                stats[key] = "—" if stats[key] is None else f"{stats[key]:.1%}"
+            for key,value in estimate(self.test_strata,self.test_labels,self.cut.value()).items():
+                stats[key] = "—" if value is None else "{:.0%} ({:.0f}–{:.0f})".format(value[0],value[1]*100,value[2]*100)
             self.status.setText(self.t("audit_summary","Reviewed {done}/{total} · cutoff {cut} · TP {tp} · TN {tn} · FP {fp} · FN {fn} · precision {precision} · recall {recall}").format(
                 done=len(self.test_labels),total=len(self.test_rows),cut=self.cut.value(),**stats))
         self.render_page(local)

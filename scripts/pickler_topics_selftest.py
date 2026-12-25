@@ -202,6 +202,15 @@ if __name__ == "__main__":
         assert len(dialog.rows)==48 and len(dialog.test_labels)==2
         dialog.audit.click()
         assert not dialog.rows and not view._staged
+        from core.topic_evaluation import balanced
+        with patch("modules.pickler.ui.topics.balanced",lambda rows,cut: balanced(rows,cut,20)):
+            dialog.audit.click()
+            wait(lambda: dialog.yes.isEnabled())
+            assert len(dialog.test_rows)==20 and sum(map(len,dialog.test_strata))==50
+            assert set(dialog.test_labels) <= {r[2] for r in dialog.test_rows}
+            assert len(dialog.rows)==20-len(dialog.test_labels)
+            assert not dialog.status.toolTip()
+            dialog.audit.click()
         assert len(engine.evaluation("blue",dialog.pool+dialog.pool)[0])==50
         assert not engine.evaluation("other",dialog.pool)[1]
         print("OK: blind evaluation, confusion matrix, correction, resume, isolation")

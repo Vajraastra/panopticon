@@ -1,6 +1,6 @@
 {
   "tool.pickler.topic.from_image_tip": "Abre el editor con esta imagen como ejemplo positivo.\nDesmarca la referencia antes de analizar si solo quieres explorar.",
-  "tool.pickler.topic.metrics_tip": "Precisión · De {predicted} coincidencias revisadas, acertó en {tp}.\nSensibilidad · De {actual} casos reales revisados, encontró {tp}.\nEjemplo: si encuentra 8 de 10 casos reales, la sensibilidad es del 80 %.\nUn falso positivo es una coincidencia incorrecta. Un falso negativo es un caso que se le escapó.\n«—» indica que no hay casos para calcular esa métrica. Solo cuentan las imágenes evaluadas.",
+  "tool.pickler.topic.metrics_tip": "Precisión · De lo que el filtro acepta, cuánto es correcto. Acertó en {tp} de {predicted} aceptadas que revisaste.\nSensibilidad · De los casos reales, cuántos encuentra. En lo revisado encontró {tp} de {actual}. El porcentaje estima el resto del conjunto, porque cada respuesta representa también a imágenes que no viste.\nEntre paréntesis va el margen del 95 %. «80% (65–90)» significa que el valor real estará probablemente entre 65 y 90. Con más respuestas se estrecha.\nUn falso positivo es una coincidencia incorrecta. Un falso negativo es un caso que se le escapó.\n«—» indica que faltan respuestas para calcular esa métrica.",
   "tool.pickler.topic.test_cut_tip": "Prueba otro mínimo con las mismas respuestas. Si bajas de 50 a 40, entran también las imágenes con 40 a menos de 50 puntos.\nLa comparación no entrena el filtro ni guarda el mínimo. Para guardarlo, sal de Evaluar y vuelve a analizar.",
   "tool.pickler.topic.miss_tip": "Falso negativo · Marcaste «Presente», pero la puntuación quedó por debajo del mínimo.\nPrueba a bajarlo. Si te equivocaste al evaluar, corrige con clic derecho.",
   "tool.pickler.topic.false_alarm_tip": "Falso positivo · Marcaste «Ausente», pero la imagen alcanzó el mínimo.\nPrueba a subirlo. Si te equivocaste al evaluar, corrige con clic derecho.",
@@ -12,7 +12,7 @@
   "tool.pickler.topic.training_need": "Para comparar faltan {p} positivos y {n} negativos con rasgos distintos. Se excluyen rasgos idénticos con votos contradictorios.",
   "tool.pickler.topic.audit_empty": "Sin evaluaciones independientes. Amplía la muestra o vuelve a entrar para revisar las pendientes.",
   "tool.pickler.topic.audit": "Evaluar",
-  "tool.pickler.topic.audit_tip": "Revisa sin ver las puntuaciones, incluso por debajo del mínimo.\nExcluye duplicados y ejemplos de entrenamiento. Las respuestas se guardan aparte.\nUsa «Enseñar al filtro» si quieres cambiar lo que aprende.",
+  "tool.pickler.topic.audit_tip": "Revisa sin ver las puntuaciones, incluso por debajo del mínimo.\nSi hay más de 120 imágenes, elige hasta 120 mezclando aceptadas y rechazadas. Así también se pueden medir temas poco frecuentes. Las aceptadas dependen del mínimo que tengas puesto al entrar.\nExcluye duplicados y ejemplos de entrenamiento. Las respuestas se guardan aparte.\nUsa «Enseñar al filtro» si quieres cambiar lo que aprende.",
   "tool.pickler.topic.audit_finish": "Ver resultados",
   "tool.pickler.topic.audit_finish_tip": "Muestra los errores y calcula la precisión y la sensibilidad con tus respuestas.\nSi faltan imágenes, el resultado es parcial. Pasa el cursor sobre el resumen para interpretarlo.",
   "tool.pickler.topic.audit_done": "Evaluación",
