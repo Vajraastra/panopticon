@@ -13,6 +13,7 @@ Reglas de oro:
 
 import sqlite3
 import logging
+import os
 import stat
 from contextlib import closing
 from pathlib import Path
@@ -66,14 +67,51 @@ def get_image_files(folder: str | Path) -> list[dict]:
     return read_image_files(folder).files
 
 
-def read_image_files(folder: str | Path, cancelled=None, *, on_file=None, checkpoint=None) -> InventoryResult:
-    """Lee sólo en modo ro; conserva archivos válidos y marca inventarios parciales."""
+class _Listings:
+    """Metadatos por carpeta: una enumeración en vez de una búsqueda por archivo.
+
+    En NTFS el listado ya trae tamaño y fechas, así que un disco mecánico lee
+    bloques seguidos y no salta por cada nombre. Es una pista acotada: el tamaño
+    listado puede ir retrasado (archivo abierto o con enlaces físicos) y quien
+    vaya a registrar una fila debe volver a consultarla.
+    """
+    MAX_FOLDERS = 64
+
+    def __init__(self):
+        self._folders = {}
+
+    def stat(self, path):
+        parent, name = os.path.split(path)
+        names = self._folders.get(parent)
+        if names is None:
+            names = {}
+            try:
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        names[entry.name] = entry
+            except OSError:
+                names = {}  # Cada consulta directa informará del error real.
+            if len(self._folders) >= self.MAX_FOLDERS:
+                self._folders.pop(next(iter(self._folders)))
+            self._folders[parent] = names
+        entry = names.get(name)
+        # Otra grafía o un archivo recién publicado: consulta directa.
+        return os.stat(path) if entry is None else entry.stat()
+
+
+def read_image_files(folder: str | Path, cancelled=None, *, on_file=None, checkpoint=None,
+                     listed=False) -> InventoryResult:
+    """Lee sólo en modo ro; conserva archivos válidos y marca inventarios parciales.
+
+    listed=True toma tamaño y fecha del listado de cada carpeta (ver _Listings).
+    """
     if on_file is not None and not callable(on_file):
         raise ValueError('invalid_inventory_sink')
     folder = Path(folder).absolute()
     catalog_path = folder / _CATALOG_FILENAME
     result = InventoryResult()
     cancelled = cancelled or (lambda: False)
+    query = _Listings().stat if listed else os.stat
     try:
         result.root_identity = directory_identity(folder)
     except OSError as exc:
@@ -104,7 +142,7 @@ def read_image_files(folder: str | Path, cancelled=None, *, on_file=None, checkp
                         continue
                     full_path = folder / filename
                     try:
-                        info = full_path.stat()
+                        info = query(str(full_path))
                         if not stat.S_ISREG(info.st_mode):
                             continue
                         entry = {

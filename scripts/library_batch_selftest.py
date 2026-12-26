@@ -278,6 +278,9 @@ class Batches(unittest.TestCase):
     def test_indexer_caps_configured_batches_without_approving_a_prefix(self):
         records = [dict(self.record, path=(Path(self.temp.name)/f'{index}.png').as_posix(),
                         filename=f'{index}.png') for index in range(205)]
+        # The indexer asks each file again before registering it.
+        for row in records:
+            Path(row['path']).write_bytes(b'x' * row['size'])
         worker = IndexerWorker(self.db, [self.temp.name])
         worker.batch_size = 1000
         sizes = []

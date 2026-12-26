@@ -361,6 +361,10 @@ class LibraryRepository:
         from core.external_registration import write
         return write(self, records, **metadata)
 
+    def get_ingest_no_ops(self, records):
+        from core.ingest_filter import classify
+        return classify(self.conn, records)
+
     def get_path_identity_ingest_state(self, canonicals, paths, *, physicals=()):
         from core.library_path_ingest import state
         return state(self.conn, canonicals, paths, self._path_coverage_cache, physicals=physicals)

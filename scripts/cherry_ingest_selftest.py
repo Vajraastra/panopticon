@@ -169,7 +169,8 @@ class ScanTests(Fixture):
             return original(operation, *args, **kwargs)
         with patch.object(self.service, 'submit', side_effect=submit), patch('core.cherry_ingest_scan.get_artist_info', return_value={}):
             self.assertEqual(reconcile(self.service, str(folder), self.event), 205)
-        self.assertEqual(calls, [100, 100, 5])
+        # The curated copy is already identical: it is counted, never rewritten.
+        self.assertEqual(calls, [100, 100, 4])
         self.assertEqual(self.count(), 205)
         self.assertEqual(self.service.read('get_file_id', path), key)
         with closing(sqlite3.connect(self.service.db_path)) as conn:
@@ -177,6 +178,88 @@ class ScanTests(Fixture):
                              (5, hashlib.sha256(b'0').hexdigest(), 'documented', 'own', 'curated'))
         self.assertEqual((folder/'catalog.db').read_bytes(), before)
         self.assertTrue(self.service.read('check_fts')['consistent'])
+
+    def writes(self):
+        calls = []
+        original = self.service.submit
+        def submit(operation, *args, **kwargs):
+            if operation == 'register_catalog_files_observed':
+                calls.append([Path(row['data']['path']).name for row in args[0]])
+            return original(operation, *args, **kwargs)
+        patched = patch.object(self.service, 'submit', side_effect=submit)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return calls
+
+    def scan(self, folder):
+        totals = [0, 0]
+        def on_batch(accepted, conflicts):
+            totals[0] += accepted
+            totals[1] += conflicts
+        count = reconcile(self.service, str(folder), self.event, on_batch=on_batch)
+        self.assertEqual(count, totals[0])
+        return totals
+
+    def receipts(self):
+        with closing(sqlite3.connect(self.service.db_path)) as conn:
+            return conn.execute('SELECT count(*) FROM panopticon_ingest_review_receipts_v1').fetchone()[0]
+
+    def test_repeated_scan_of_an_unchanged_catalog_writes_nothing(self):
+        folder = self.seed(self.watch()/'artist', 205)
+        self.assertEqual(self.scan(folder), [205, 0])
+        calls, before = self.writes(), self.receipts()
+        self.assertEqual(self.scan(folder), [205, 0])
+        self.assertEqual((calls, self.receipts()), ([], before))
+
+    def test_repeated_scan_registers_only_new_files(self):
+        folder = self.seed(self.watch()/'artist', 3)
+        self.scan(folder)
+        with closing(sqlite3.connect(folder/'catalog.db')) as conn:
+            conn.execute('INSERT INTO files VALUES(?,?,?,?,?)', ('a'*64, 'new.png', 'private', 1, 3))
+            conn.commit()
+        (folder/'new.png').write_bytes(b'new')
+        calls = self.writes()
+        self.assertEqual(self.scan(folder), [4, 0])
+        self.assertEqual(calls, [['new.png']])
+
+    def test_changed_size_and_digest_still_reach_review_once(self):
+        folder = self.seed(self.watch()/'artist', 3)
+        self.scan(folder)
+        (folder/'0.png').write_bytes(b'replaced contents')
+        with closing(sqlite3.connect(folder/'catalog.db')) as conn:
+            conn.execute("UPDATE files SET hash=? WHERE filename='1.png'", ('b'*64,))
+            conn.commit()
+        calls = self.writes()
+        self.assertEqual(self.scan(folder), [1, 2])
+        self.assertEqual([sorted(names) for names in calls], [['0.png', '1.png']])
+        self.assertEqual(self.service.read('get_ingest_review_status')['open_count'], 2)
+        # Already open and identical: still reported, not written again.
+        self.assertEqual(self.scan(folder), [1, 2])
+        self.assertEqual(len(calls), 1)
+        # A further change is a different contradiction.
+        (folder/'0.png').write_bytes(b'replaced again, longer')
+        self.assertEqual(self.scan(folder), [1, 2])
+        self.assertEqual(calls[1:], [['0.png']])
+        self.assertEqual(self.service.read('get_ingest_review_status')['open_count'], 3)
+
+    def test_missing_origin_is_still_filled_in(self):
+        folder = self.seed(self.watch()/'artist')
+        self.service.submit('register_files_minimal', [dict(path=str(folder/'0.png'), filename='0.png',
+            size=7, created=1)]).result(2)
+        calls = self.writes()
+        self.assertEqual(self.scan(folder), [1, 0])
+        self.assertEqual(calls, [['0.png']])
+        with closing(sqlite3.connect(self.service.db_path)) as conn:
+            self.assertEqual(conn.execute('SELECT hash_original,origin_url FROM files').fetchone(),
+                             (hashlib.sha256(b'0').hexdigest(), 'private'))
+
+    def test_prepared_identities_keep_the_full_route(self):
+        folder = self.seed(self.watch()/'artist', 2)
+        self.scan(folder)
+        self.service.backfill_path_identity()
+        calls = self.writes()
+        self.assertEqual(self.scan(folder), [2, 0])
+        self.assertEqual(len(calls), 1)
 
     def test_nested_catalog_startup_scope_skips_uncatalogued_images(self):
         watch = self.watch()

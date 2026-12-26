@@ -70,7 +70,7 @@ class InventorySpool:
             raise InventoryCancelled()
 
     @staticmethod
-    def _record(value):
+    def record(value):
         required = {'path','filename','size','created'}
         optional = {'hash_original','origin_url','origin_site','artist'}
         if (type(value) is not dict or not required <= value.keys() or value.keys()-required-optional
@@ -87,7 +87,7 @@ class InventorySpool:
         if self._sealed:
             raise ValueError('sealed_inventory_spool')
         try:
-            value = self._record(value)
+            value = self.record(value)
             raw = (json.dumps(value, ensure_ascii=True, separators=(',', ':'), allow_nan=False)+'\n').encode('ascii')
             if len(raw) > MAX_RECORD_BYTES or self._bytes+len(raw) > MAX_STREAM_BYTES:
                 raise ValueError('inventory_spool_too_large')
@@ -120,7 +120,7 @@ class InventorySpool:
         if (len(raw) != size or size > MAX_RECORD_BYTES or not raw.endswith(b'\n')
                 or hashlib.sha256(raw).digest() != digest):
             raise ValueError('invalid_inventory_spool')
-        value = self._record(json.loads(raw))
+        value = self.record(json.loads(raw))
         if value['path'] != path:
             raise ValueError('invalid_inventory_spool')
         return value, raw

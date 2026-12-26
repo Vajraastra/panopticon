@@ -8,6 +8,7 @@ from core.inventory import InventoryResult, InventoryStatus, directory_identity,
 
 from core.inventory_candidates import InventoryCandidates, IdentityCache, pages, InventoryCancelled
 from core.library_service import LibraryError
+from core.ingest_filter import pending, refreshed
 from core.library_batch import BatchCancelled, MAX_BATCH_ROWS
 from core.inventory_spool import InventorySpool
 from core.inventory_walk import entries as tree_entries, InventoryUnavailable
@@ -77,7 +78,13 @@ class IndexerWorker(QThread):
                                     result.fail(InventoryStatus.CANCELLED)
                                     break
                                 batch = result.files[i:i + batch_size]
-                                if not self.db.register_files_minimal(batch, cancel_event=self._inventory_cancel):
+                                rows = batch
+                                service = getattr(self.db, 'service', None)
+                                if service is not None:
+                                    # Known files need no transaction or receipt.
+                                    rows = refreshed(pending(service, batch, self._inventory_cancel)[0],
+                                                     lambda exc: result.fail(InventoryStatus.ERROR, exc))
+                                if rows and not self.db.register_files_minimal(rows, cancel_event=self._inventory_cancel):
                                     result.fail(InventoryStatus.ERROR, "No se pudo confirmar el lote")
                                     break
                                 total_found += len(batch)
@@ -297,7 +304,7 @@ class IndexerWorker(QThread):
         if sink is None:
             inventory = read_image_files(folder, cancelled=lambda: not self.is_running)
         else:
-            inventory = read_image_files(folder, cancelled=lambda: not self.is_running,
+            inventory = read_image_files(folder, cancelled=lambda: not self.is_running, listed=True,
                                          on_file=lambda entry: sink.append(convert(entry)))
         result = InventoryResult(status=inventory.status, issues=list(inventory.issues),
                                  root_identity=inventory.root_identity)

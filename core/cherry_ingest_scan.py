@@ -3,6 +3,7 @@ from pathlib import Path
 
 from core.catalog_reader import is_cherry_catalog, read_image_files, get_artist_info
 from core.cherry_ingest_queue import WatchedService
+from core.ingest_filter import pending, refreshed
 from core.inventory_candidates import InventoryCancelled
 from core.inventory_spool import InventorySpool
 from core.inventory_walk import entries
@@ -88,26 +89,51 @@ def reconcile(service, folder, event, *, on_batch=None, on_activity=None, checkp
                 raise ValueError('cherry_ingest_catalog_outside_scope')
             artist = get_artist_info(catalog) or {}
             with InventorySpool(cancel_event=event) as spool:
+                # Rows already known are only counted. The spool keeps what may
+                # need a write until the whole catalog has been read.
+                window, known = [], [0, 0]
+
+                def triage():
+                    rows, unchanged, reviewed = pending(service, window, event)
+                    spool.extend(rows)
+                    known[0] += unchanged
+                    known[1] += reviewed
+                    window.clear()
+                    if on_activity is not None:
+                        on_activity(catalog, 0, -1)
+
                 def accept(row):
-                    spool.append(dict(path=row['path'], filename=row['filename'],
+                    window.append(InventorySpool.record(dict(path=row['path'], filename=row['filename'],
                         size=row['size'], created=row['created'],
                         hash_original=row.get('cherry_hash'), origin_url=row.get('cherry_url'),
-                        origin_site=artist.get('primary_site'), artist=artist.get('display_name')))
-                    if on_activity is not None and len(spool) % 100 == 0:
-                        on_activity(catalog, 0, -1)
+                        origin_site=artist.get('primary_site'), artist=artist.get('display_name'))))
+                    if len(window) == 100:
+                        triage()
                 source = read_image_files(catalog, cancelled=event.is_set, on_file=accept,
-                                          checkpoint=checkpoint)
+                                          checkpoint=checkpoint, listed=True)
                 if cancelled():
                     raise InventoryCancelled()
+                if window:
+                    triage()
                 spool.seal()
-                observed_count = len(spool)
+                skipped = sum(known)
+                observed_count = skipped + len(spool)
                 total = observed_count if source.complete else -1
                 if on_activity is not None:
                     on_activity(catalog, 0, total)
-                for start in range(0, observed_count, 100):
+                if skipped:
+                    count += known[0]
+                    if on_batch is not None:
+                        on_batch(*known)
+                    if on_activity is not None:
+                        on_activity(catalog, skipped, total)
+                for start in range(0, len(spool), 100):
                     if cancelled():
                         raise InventoryCancelled()
-                    batch = spool[start:start + 100]
+                    block = spool[start:start + 100]
+                    batch = refreshed(block, onerror)
+                    if not batch:
+                        continue
                     if (not same_directory(parent, directory(watch, event)) or
                             not same_directory(initial, directory(folder, event)) or
                             not same_directory(root, directory(catalog, event))):
@@ -126,7 +152,7 @@ def reconcile(service, folder, event, *, on_batch=None, on_activity=None, checkp
                     if on_batch is not None:
                         on_batch(notice['accepted'], notice['conflicts'])
                     if on_activity is not None:
-                        on_activity(catalog, start + len(batch), total)
+                        on_activity(catalog, skipped + start + len(block), total)
                 if not source.complete:
                     onerror(source.issues[0] if source.issues else source.status.value)
         if cancelled():

@@ -17,7 +17,11 @@ def state(conn, canonicals, paths, cache=None, *, coverage=None, physicals=()):
             or len(canonicals) > 100 or len(paths) > 100 or type(physicals) not in (list, tuple)
             or len(physicals) > 100):
         raise ValueError('invalid_path_ingest_batch')
-    coverage = status(conn, cache) if coverage is None else coverage
+    if coverage is None:
+        # Without prepared identities only that fact is used: skip the full
+        # table count that status() would repeat for every batch.
+        coverage = (status(conn, cache) if prepared(conn) else
+                    dict(prepared=False, total=None, pending=None, unresolved=0, conflict_groups=0))
     result = dict(coverage=coverage, clock=token(conn), matches=[], historical=[], candidates=[])
     if not coverage['prepared'] or not canonicals:
         return result
