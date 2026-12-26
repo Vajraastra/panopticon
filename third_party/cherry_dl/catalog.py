@@ -1050,6 +1050,28 @@ async def add_file(
         await db.commit()
 
 
+async def add_archive_members(artist_dir: Path, archive: dict, entries: list[dict]) -> None:
+    """Registra en una transacción los miembros nuevos de un paquete.
+
+    Heredan la procedencia del paquete sin crear recibo de URL, igual que
+    `add_file(content_role='archive_member')`. Un hash ya registrado no cambia.
+    """
+    now = int(time.time())
+    async with _db(artist_dir / CATALOG_NAME) as db:
+        await db.executemany(
+            """
+            INSERT OR IGNORE INTO files
+                (hash, filename, url_source, date_added, file_size, counter,
+                 is_preview, content_service, post_id, content_role)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, 'archive_member')
+            """,
+            [(entry["hash"], entry["target"], archive.get("url_source"), now,
+              entry["size"], entry["counter"], archive.get("content_service") or "",
+              archive.get("post_id") or "") for entry in entries],
+        )
+        await db.commit()
+
+
 async def relocate_file(artist_dir: Path, file_hash: str, filename: str) -> None:
     """Actualiza sólo la ruta después de organizar un archivo; conserva su identidad."""
     async with _db(artist_dir / CATALOG_NAME) as db:

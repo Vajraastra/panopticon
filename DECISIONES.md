@@ -74,6 +74,13 @@ del motor para confirmar rutas y miembros después del recibo Native. Antes de S
 `counter_highwater.py` sólo eleva contadores mediante `catalog.ensure_counter_at_least`.
 Estas puertas también son deliberadas: ningún wrapper escribe SQL Cherry.
 
+**Desempaque por altas (David, 2026-12-26):** `scripts/cherry_unpack.py` extrae los paquetes ya
+descargados y sólo da de alta lo nuevo con la API del motor; no renombra, no renumera y conserva los
+paquetes, por eso no pasa por el contrato Native de abajo. Compara con el catálogo del proyecto **y con
+toda `panopticon.db`**: en DeiCreatrix y fjordguten el catálogo no conocía miles de imágenes que la
+biblioteca sí tenía como retiradas. Lo retirado no vuelve salvo con `--restore`. Los paquetes con
+programas (juegos) se dejan enteros.
+
 ## Mantenimiento con una biblioteca Native indexada
 
 El motor mantiene archivos y catálogos Cherry; no reconcilia por sí solo los IDs

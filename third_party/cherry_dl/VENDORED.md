@@ -1093,3 +1093,10 @@ nuevo queda listo para Sync; un alta rechazada no recrea una carpeta ausente.
 Un `ValueError` lógico (reserva que excede la cuota, token ausente) ya no la deja inservible:
 antes, al llegar al límite de GB/hora todas las descargas fallaban con «La cuota de tráfico
 requiere recuperación».
+
+### Alta de miembros de paquete en lote (2026-12-26)
+
+`catalog.add_archive_members()` registra en una transacción los miembros nuevos de un ZIP/RAR, con la
+misma procedencia que `add_file(content_role='archive_member')` y sin recibo de URL. Motivo:
+`add_file` abre conexión y confirma por archivo; con decenas de miles de miembros en un disco
+mecánico eso multiplica las escrituras. Un hash existente no cambia. Lo usa `scripts/cherry_unpack.py`.
